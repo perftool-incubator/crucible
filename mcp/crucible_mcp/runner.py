@@ -76,6 +76,67 @@ def _bounded_plan_fingerprint(plan: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def supervisor_podman_arguments(
+    *,
+    container_name: str,
+    job_id: str,
+    session_id: str,
+    job_directory: Path,
+    event_path: Path,
+    crucible_home: Path,
+    controller_image: str,
+    operation: str,
+    command: Sequence[str],
+) -> list[str]:
+    """Build the fixed host Podman arguments for one MCP job supervisor.
+
+    The result starts with the ``run`` subcommand and must be prefixed with
+    ``podman`` by the caller.  The host bridge policy validates this exact
+    shape; keep the two in sync.  ``mcp/tests/test_host_bridge.py`` checks the
+    runner output against the policy.
+    """
+
+    return [
+        "run",
+        "--detach",
+        "--rm",
+        "--pull=never",
+        "--name",
+        container_name,
+        "--label",
+        f"io.crucible.mcp.job-id={job_id}",
+        "--label",
+        "io.crucible.mcp.supervisor=true",
+        "--privileged",
+        "--pid=host",
+        "--ipc=host",
+        "--net=host",
+        "--security-opt=label=disable",
+        f"--mount=type=bind,source={job_directory},destination=/job",
+        f"--mount=type=bind,source={crucible_home},destination={crucible_home}",
+        "--env",
+        f"PYTHONPATH={crucible_home / 'mcp'}",
+        "--env",
+        f"CRUCIBLE_MCP_SESSION_ID={session_id}",
+        "--env",
+        f"CRUCIBLE_MCP_EVENT_FILE={event_path}",
+        "--env",
+        f"CRUCIBLE_MCP_CGROUP_PARENT={MCP_SERVICE_CGROUP_PARENT}",
+        controller_image,
+        "python3",
+        "-m",
+        "crucible_mcp.supervisor",
+        "--operation",
+        operation,
+        "--job-directory",
+        "/job",
+        "--working-directory",
+        str(crucible_home),
+        "--",
+        *command,
+    ]
+
+
 class SupervisorInspectionError(RuntimeError):
     """Podman could not reliably report a supervisor's state."""
 
@@ -985,45 +1046,17 @@ class RunManager:
                 supervision_directory=str(job_directory),
             )
 
-        podman_arguments = [
-            "run",
-            "--detach",
-            "--rm",
-            "--pull=never",
-            "--name",
-            container_name,
-            "--label",
-            f"io.crucible.mcp.job-id={job_id}",
-            "--label",
-            "io.crucible.mcp.supervisor=true",
-            "--privileged",
-            "--pid=host",
-            "--ipc=host",
-            "--net=host",
-            "--security-opt=label=disable",
-            f"--mount=type=bind,source={job_directory},destination=/job",
-            f"--mount=type=bind,source={home},destination={home}",
-            "--env",
-            f"PYTHONPATH={home / 'mcp'}",
-            "--env",
-            f"CRUCIBLE_MCP_SESSION_ID={session_id}",
-            "--env",
-            f"CRUCIBLE_MCP_EVENT_FILE={event_path}",
-            "--env",
-            f"CRUCIBLE_MCP_CGROUP_PARENT={MCP_SERVICE_CGROUP_PARENT}",
-            self.supervisor_image,
-            "python3",
-            "-m",
-            "crucible_mcp.supervisor",
-            "--operation",
-            job.operation,
-            "--job-directory",
-            "/job",
-            "--working-directory",
-            str(home),
-            "--",
-            *command,
-        ]
+        podman_arguments = supervisor_podman_arguments(
+            container_name=container_name,
+            job_id=job_id,
+            session_id=session_id,
+            job_directory=job_directory,
+            event_path=event_path,
+            crucible_home=home,
+            controller_image=self.supervisor_image,
+            operation=job.operation,
+            command=command,
+        )
         try:
             result = subprocess.run(
                 self._supervisor_podman_command(podman_arguments),

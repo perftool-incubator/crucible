@@ -29,6 +29,10 @@ from .host import (
 from .host_bridge_client import MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES
 
 _SUPERVISOR_INSPECT_FORMAT = "{{.Id}}|{{.State.Status}}|{{.State.ExitCode}}|{{.State.Pid}}"
+_SUPERVISOR_SESSION_SLOT = "<mcp-session-id>"
+_SUPERVISOR_EVENT_SLOT = "<mcp-event-file>"
+_SUPERVISOR_OPERATION_SLOT = "<mcp-operation>"
+_SUPERVISOR_JOB_MOUNT_SLOT = "<job-mount>"
 _JOB_NAME = re.compile(r"^crucible-mcp-job-([0-9a-f-]{36})$")
 _RUN_NAME = re.compile(r"^crucible-rickshaw-run-([0-9a-f-]{36})$")
 _ALLOWED_OPERATIONS = {
@@ -164,7 +168,7 @@ class HostCommandPolicy:
             raise BridgeRequestError("unarchive operation must target a .tar.xz file")
 
     def _validate_supervisor_run(self, command: list[str]) -> None:
-        if len(command) < 38 or command[:5] != [
+        if len(command) < 7 or command[:5] != [
             "podman", "run", "--detach", "--rm", "--pull=never"
         ]:
             raise BridgeRequestError("unsupported host Podman command")
@@ -174,6 +178,33 @@ class HostCommandPolicy:
         if not match:
             raise BridgeRequestError("unsupported supervisor container name")
         job_id = self._uuid(match.group(1))
+
+        # The launch shape is fixed.  Identity, operation, and job mount slots
+        # are filled in below; every position is derived from this template so
+        # adding an argument cannot silently shift an index.
+        expected = [
+            "podman", "run", "--detach", "--rm", "--pull=never", "--name", command[6],
+            "--label", f"io.crucible.mcp.job-id={job_id}", "--label",
+            "io.crucible.mcp.supervisor=true", "--privileged", "--pid=host", "--ipc=host",
+            "--net=host", "--security-opt=label=disable",
+            _SUPERVISOR_JOB_MOUNT_SLOT,
+            f"--mount=type=bind,source={self.home},destination={self.home}",
+            "--env", f"PYTHONPATH={self.home / 'mcp'}", "--env",
+            _SUPERVISOR_SESSION_SLOT, "--env", _SUPERVISOR_EVENT_SLOT, "--env",
+            f"CRUCIBLE_MCP_CGROUP_PARENT={MCP_SERVICE_CGROUP_PARENT}",
+            self.controller_image,
+            "python3", "-m", "crucible_mcp.supervisor", "--operation",
+            _SUPERVISOR_OPERATION_SLOT,
+            "--job-directory", "/job", "--working-directory", str(self.home), "--",
+        ]
+        job_mount_index = expected.index(_SUPERVISOR_JOB_MOUNT_SLOT)
+        session_index = expected.index(_SUPERVISOR_SESSION_SLOT)
+        event_index = expected.index(_SUPERVISOR_EVENT_SLOT)
+        operation_index = expected.index(_SUPERVISOR_OPERATION_SLOT)
+        child_index = len(expected)
+        if len(command) <= child_index:
+            raise BridgeRequestError("unsupported host Podman command")
+
         job_directory = (self.job_root / job_id).resolve(strict=True)
         if job_directory.parent != self.job_root or not job_directory.is_dir():
             raise BridgeRequestError("supervision directory is outside the configured job root")
@@ -185,34 +216,25 @@ class HostCommandPolicy:
         ]:
             raise BridgeRequestError("supervisor labels do not match the job")
 
-        session_value = command[21] if len(command) > 21 else ""
-        event_value = command[23] if len(command) > 23 else ""
-        operation = command[31] if len(command) > 31 else ""
         try:
-            session_id = self._uuid(session_value.removeprefix("CRUCIBLE_MCP_SESSION_ID="))
+            session_id = self._uuid(
+                command[session_index].removeprefix("CRUCIBLE_MCP_SESSION_ID=")
+            )
         except BridgeRequestError:
             raise BridgeRequestError("invalid supervisor session identity") from None
         event_path = str(job_directory / "events.jsonl")
-        expected = [
-            "podman", "run", "--detach", "--rm", "--pull=never", "--name", command[6],
-            "--label", f"io.crucible.mcp.job-id={job_id}", "--label",
-            "io.crucible.mcp.supervisor=true", "--privileged", "--pid=host", "--ipc=host",
-            "--net=host", "--security-opt=label=disable",
-            f"--mount=type=bind,source={job_directory},destination=/job",
-            f"--mount=type=bind,source={self.home},destination={self.home}",
-            "--env", f"PYTHONPATH={self.home / 'mcp'}", "--env",
-            f"CRUCIBLE_MCP_SESSION_ID={session_id}", "--env",
-            f"CRUCIBLE_MCP_EVENT_FILE={event_path}", "--env",
-            f"CRUCIBLE_MCP_CGROUP_PARENT={MCP_SERVICE_CGROUP_PARENT}",
-            self.controller_image,
-            "python3", "-m", "crucible_mcp.supervisor", "--operation", operation,
-            "--job-directory", "/job", "--working-directory", str(self.home), "--",
-        ]
-        if command[:37] != expected or event_value != f"CRUCIBLE_MCP_EVENT_FILE={event_path}":
+        expected[job_mount_index] = (
+            f"--mount=type=bind,source={job_directory},destination=/job"
+        )
+        expected[session_index] = f"CRUCIBLE_MCP_SESSION_ID={session_id}"
+        expected[event_index] = f"CRUCIBLE_MCP_EVENT_FILE={event_path}"
+        operation = command[operation_index]
+        expected[operation_index] = operation
+        if command[:child_index] != expected:
             raise BridgeRequestError("supervisor launch arguments do not match the host policy")
         if operation not in _ALLOWED_OPERATIONS:
             raise BridgeRequestError("unsupported MCP supervisor operation")
-        self._validate_cli_operation(operation, command[37:], job_directory)
+        self._validate_cli_operation(operation, command[child_index:], job_directory)
 
     def validate(self, request: dict[str, Any]) -> tuple[list[str], str, float | None]:
         command = request.get("command")

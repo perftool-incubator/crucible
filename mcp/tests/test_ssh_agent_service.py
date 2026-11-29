@@ -18,7 +18,6 @@ class TestSSHAgentService(unittest.TestCase):
             'container_run_file_args=("--mount=type=bind,source=/,destination=/hostfs")',
             base,
         )
-
         listener_start = base.index("container_mcp_listener_args=()")
         bridge_start = base.index("container_mcp_host_bridge_args=()", listener_start)
         listener_args = base[listener_start:bridge_start]

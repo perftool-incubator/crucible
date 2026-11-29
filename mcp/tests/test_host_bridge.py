@@ -6,11 +6,13 @@ import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from crucible_mcp.host import MCP_SERVICE_CGROUP_PARENT
 from crucible_mcp.host_bridge import (
     BridgeRequestError,
     HostCommandPolicy,
     _RequestHandler,
 )
+from crucible_mcp.runner import supervisor_podman_arguments
 
 
 class TestHostCommandPolicy(unittest.TestCase):
@@ -76,6 +78,34 @@ class TestHostCommandPolicy(unittest.TestCase):
         self.assertNotIn("CRUCIBLE_MCP_SESSION_ID", environment)
         self.assertEqual(
             environment["CRUCIBLE_MCP_CGROUP_PARENT"], "crucible-mcp.slice"
+        )
+        self.assertEqual(timeout, 30.0)
+
+    def test_runner_supervisor_launch_shape_satisfies_host_policy(self):
+        """The runner's launch arguments must pass the bridge policy unchanged."""
+
+        arguments = supervisor_podman_arguments(
+            container_name=f"crucible-mcp-job-{self.job_id}",
+            job_id=self.job_id,
+            session_id=self.session_id,
+            job_directory=self.job_directory.resolve(),
+            event_path=(self.job_directory / "events.jsonl").resolve(),
+            crucible_home=self.home.resolve(),
+            controller_image="controller:test",
+            operation="run",
+            command=[
+                str(self.home.resolve() / "bin" / "crucible"),
+                "run",
+                str(self.run_file.resolve()),
+            ],
+        )
+        command = ["podman", *arguments]
+        validated, environment, timeout = self.policy.validate(
+            {"command": command, "working_directory": "/", "environment": {}}
+        )
+        self.assertEqual(validated[-len(command):], command)
+        self.assertEqual(
+            environment["CRUCIBLE_MCP_CGROUP_PARENT"], MCP_SERVICE_CGROUP_PARENT
         )
         self.assertEqual(timeout, 30.0)
 
