@@ -273,10 +273,14 @@ unarchive, and indexed-result deletion. The CLI therefore sees the same
 Crucible checkout, configuration, filesystem, and Podman store as a host CLI
 invocation; the job supervisor does not create a nested Podman store.
 Dependencies are started by that host-side CLI process and use the normal
-readiness checks. Host service containers remain running after a job completes
-and can be stopped through normal host service management. Only the separate
-host bridge and per-job supervisor containers require host namespace access;
-the MCP listener itself does not.
+readiness checks. Containers created by an MCP host-side CLI process use the
+fixed `crucible-mcp.slice` cgroup parent (passed as
+`CRUCIBLE_MCP_CGROUP_PARENT`), so they outlive the transient supervisor and
+host bridge containers; `systemctl status crucible-mcp.slice` shows the slice
+while any of them are running. Host service containers remain running after a
+job completes and can be stopped through normal host service management. Only
+the separate host bridge and per-job supervisor containers require host
+namespace access; the MCP listener itself does not.
 
 #### MCP tools
 

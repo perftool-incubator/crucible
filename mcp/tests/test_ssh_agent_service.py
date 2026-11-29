@@ -48,6 +48,14 @@ class TestSSHAgentService(unittest.TestCase):
             base,
         )
 
+    def test_mcp_host_operations_use_a_durable_service_cgroup_parent(self):
+        base = (self.repository / "bin/base").read_text(encoding="utf-8")
+        self.assertIn('if [ -n "${CRUCIBLE_MCP_CGROUP_PARENT:-}" ]; then', base)
+        self.assertIn(
+            'container_common_args+=("--cgroup-parent=${CRUCIBLE_MCP_CGROUP_PARENT}")',
+            base,
+        )
+
     def test_listener_arguments_use_canonical_mount_paths(self):
         base = (self.repository / "bin/base").read_text(encoding="utf-8")
         command_position = base.index("mcp_cmd=(")
