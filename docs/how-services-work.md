@@ -272,6 +272,8 @@ includes `crucible run`, local post-processing and indexing, archive and
 unarchive, and indexed-result deletion. The CLI therefore sees the same
 Crucible checkout, configuration, filesystem, and Podman store as a host CLI
 invocation; the job supervisor does not create a nested Podman store.
+The supervisor container itself is launched with `--cgroups=disabled`, so its
+transient cgroup does not become the owner of service lifetimes or bind mounts.
 Dependencies are started by that host-side CLI process and use the normal
 readiness checks. Containers created by an MCP host-side CLI process use the
 fixed `crucible-mcp.slice` cgroup parent (passed as

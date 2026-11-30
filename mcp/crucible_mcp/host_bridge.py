@@ -184,6 +184,7 @@ class HostCommandPolicy:
         # adding an argument cannot silently shift an index.
         expected = [
             "podman", "run", "--detach", "--rm", "--pull=never", "--name", command[6],
+            "--cgroups=disabled",
             "--label", f"io.crucible.mcp.job-id={job_id}", "--label",
             "io.crucible.mcp.supervisor=true", "--privileged", "--pid=host", "--ipc=host",
             "--net=host", "--security-opt=label=disable",
@@ -208,7 +209,7 @@ class HostCommandPolicy:
         job_directory = (self.job_root / job_id).resolve(strict=True)
         if job_directory.parent != self.job_root or not job_directory.is_dir():
             raise BridgeRequestError("supervision directory is outside the configured job root")
-        if command[7:11] != [
+        if command[8:12] != [
             "--label",
             f"io.crucible.mcp.job-id={job_id}",
             "--label",
