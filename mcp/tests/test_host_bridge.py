@@ -1,4 +1,5 @@
 import select
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -6,7 +7,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from crucible_mcp.host import MCP_SERVICE_CGROUP_PARENT
+from crucible_mcp.host import HOST_PROC_MOUNT, MCP_SERVICE_CGROUP_PARENT
 from crucible_mcp.host_bridge import (
     BridgeRequestError,
     HostCommandPolicy,
@@ -54,10 +55,11 @@ class TestHostCommandPolicy(unittest.TestCase):
             child = [str(self.home / "bin" / "crucible"), "run", str(self.run_file)]
         return [
             "podman", "run", "--detach", "--rm", "--pull=never", "--name", name,
+            "--user=0:0",
             "--cgroups=disabled",
             "--label", f"io.crucible.mcp.job-id={self.job_id}", "--label",
-            "io.crucible.mcp.supervisor=true", "--privileged", "--pid=host", "--ipc=host",
-            "--net=host", "--security-opt=label=disable",
+            "io.crucible.mcp.supervisor=true", "--privileged", "--ipc=host",
+            "--net=host", "--security-opt=label=disable", HOST_PROC_MOUNT,
             f"--mount=type=bind,source={self.job_directory.resolve()},destination=/job",
             f"--mount=type=bind,source={self.home.resolve()},destination={self.home.resolve()}",
             "--env", f"PYTHONPATH={self.home.resolve() / 'mcp'}", "--env",
@@ -81,6 +83,98 @@ class TestHostCommandPolicy(unittest.TestCase):
             environment["CRUCIBLE_MCP_CGROUP_PARENT"], "crucible-mcp.slice"
         )
         self.assertEqual(timeout, 30.0)
+
+    def test_generated_supervisor_arguments_are_accepted_by_podman_create(self):
+        podman = shutil.which("podman")
+        if podman is None:
+            self.skipTest("Podman is unavailable")
+        available = subprocess.run(
+            [podman, "info", "--format", "{{.Host.Arch}}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if available.returncode != 0:
+            self.skipTest("Podman runtime is unavailable")
+
+        image_suffix = uuid.uuid4().hex
+        image = f"localhost/crucible-mcp-launch-test:{image_suffix}"
+        job_id = str(uuid.uuid4())
+        session_id = str(uuid.uuid4())
+        job_directory = self.job_root / job_id
+        (job_directory / "input").mkdir(parents=True)
+        run_file = job_directory / "input" / "run-file.json"
+        run_file.write_text("{}", encoding="utf-8")
+        container_name = f"crucible-mcp-job-{job_id}"
+
+        with tempfile.TemporaryDirectory() as build_directory:
+            containerfile = Path(build_directory) / "Containerfile"
+            containerfile.write_text(
+                'FROM scratch\nCMD ["python3"]\n',
+                encoding="utf-8",
+            )
+            build = subprocess.run(
+                [podman, "build", "-t", image, build_directory],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+
+            try:
+                arguments = supervisor_podman_arguments(
+                    container_name=container_name,
+                    job_id=job_id,
+                    session_id=session_id,
+                    job_directory=job_directory.resolve(),
+                    event_path=(job_directory / "events.jsonl").resolve(),
+                    crucible_home=self.home.resolve(),
+                    controller_image=image,
+                    operation="run",
+                    command=[
+                        str(self.home.resolve() / "bin" / "crucible"),
+                        "run",
+                        str(run_file.resolve()),
+                    ],
+                )
+                policy = HostCommandPolicy(
+                    self.home,
+                    image,
+                    self.job_root,
+                    self.run_root,
+                    self.archive_root,
+                )
+                policy.validate(
+                    {
+                        "command": ["podman", *arguments],
+                        "working_directory": "/",
+                        "environment": {},
+                    }
+                )
+                create_command = [podman, "create", *arguments[2:]]
+                created = subprocess.run(
+                    create_command,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(created.returncode, 0, created.stderr)
+            finally:
+                subprocess.run(
+                    [podman, "rm", "-f", container_name],
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+                subprocess.run(
+                    [podman, "rmi", "-f", image],
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
 
     def test_runner_supervisor_launch_shape_satisfies_host_policy(self):
         """The runner's launch arguments must pass the bridge policy unchanged."""

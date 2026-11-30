@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from .host import host_context_command, host_context_environment
+from .host import HOST_PROC_ROOT, host_context_command, host_context_environment
 
 
 _MAINTENANCE_OPERATIONS = frozenset(
@@ -62,7 +62,9 @@ def run_job(
     try:
         with log_path.open("ab") as log:
             result = subprocess.run(
-                host_context_command(command, str(working_directory)),
+                host_context_command(
+                    command, str(working_directory), host_proc_root=HOST_PROC_ROOT
+                ),
                 cwd="/",
                 env=host_context_environment(
                     os.environ, preserve_mcp_session=True

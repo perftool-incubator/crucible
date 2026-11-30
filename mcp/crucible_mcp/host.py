@@ -23,6 +23,8 @@ _MCP_SESSION_ENVIRONMENT = (
     "CRUCIBLE_MCP_EVENT_FILE",
 )
 MCP_SERVICE_CGROUP_PARENT = "crucible-mcp.slice"
+HOST_PROC_ROOT = Path("/hostproc")
+HOST_PROC_MOUNT = f"--mount=type=bind,source=/proc,destination={HOST_PROC_ROOT}"
 DEFAULT_HOST_BRIDGE_SOCKET = Path(
     "/var/lib/crucible/mcp/host-bridge/bridge.sock"
 )
@@ -37,16 +39,22 @@ _HOST_SYSTEM_PATH = (
 
 
 def host_context_command(
-    command: Sequence[str], working_directory: str = "/"
+    command: Sequence[str],
+    working_directory: str = "/",
+    *,
+    host_proc_root: str | Path = "/proc",
 ) -> list[str]:
     """Enter the host namespaces/root before executing a command."""
 
+    host_init = Path(host_proc_root) / "1"
+    host_namespaces = host_init / "ns"
+
     return [
         "nsenter",
-        "--mount=/proc/1/ns/mnt",
-        "--cgroup=/proc/1/ns/cgroup",
-        "--net=/proc/1/ns/net",
-        "--root=/proc/1/root",
+        f"--mount={host_namespaces / 'mnt'}",
+        f"--cgroup={host_namespaces / 'cgroup'}",
+        f"--net={host_namespaces / 'net'}",
+        f"--root={host_init / 'root'}",
         f"--wdns={working_directory}",
         "--",
         *command,
