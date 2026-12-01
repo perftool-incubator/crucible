@@ -278,9 +278,11 @@ slice rather than an owner of service lifetimes or bind mounts.
 Dependencies are started by that host-side CLI process and use the normal
 readiness checks. Containers created by an MCP host-side CLI process use the
 fixed `crucible-mcp.slice` cgroup parent (passed as
-`CRUCIBLE_MCP_CGROUP_PARENT`), so they outlive the transient supervisor and
-host bridge containers; `systemctl status crucible-mcp.slice` shows the slice
-while any of them are running. Host service containers remain running after a
+`CRUCIBLE_MCP_CGROUP_PARENT`) with `--cgroups=no-conmon`. The service remains
+in the durable slice while its `conmon` monitor is not tied to the transient
+supervisor cgroup, so both the service and monitor outlive the supervisor and
+host bridge containers. `systemctl status crucible-mcp.slice` shows the slice
+while any service is running. Host service containers remain running after a
 job completes and can be stopped through normal host service management. Only
 the separate host bridge and per-job supervisor containers require host
 namespace access; the MCP listener itself does not.

@@ -339,6 +339,7 @@ class TestSupervisorRuntime(unittest.TestCase):
                     "--name",
                     service_name,
                     f"--cgroup-parent={MCP_SERVICE_CGROUP_PARENT}",
+                    "--cgroups=no-conmon",
                     image,
                     "python3",
                     "-c",
