@@ -1,7 +1,10 @@
+import json
+import os
 import select
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -296,6 +299,112 @@ class TestHostCommandPolicy(unittest.TestCase):
     def test_rejects_relative_operation_paths(self):
         with self.assertRaises(BridgeRequestError):
             self.policy._canonical_child("run-one", self.run_root, directory=True)
+
+
+@unittest.skipUnless(os.geteuid() == 0, "rootful Podman is required")
+@unittest.skipIf(shutil.which("podman") is None, "Podman is unavailable")
+@unittest.skipUnless(
+    Path("/run/systemd/system").is_dir(), "systemd is required for cgroups"
+)
+class TestSupervisorRuntime(unittest.TestCase):
+    def test_generated_supervisor_launch_keeps_service_running_after_supervisor_exit(
+        self,
+    ):
+        podman = shutil.which("podman")
+        image = os.environ.get(
+            "CRUCIBLE_MCP_RUNTIME_IMAGE", "quay.io/crucible/controller:latest"
+        )
+        job_id = str(uuid.uuid4())
+        supervisor_name = f"crucible-mcp-job-{job_id}"
+        service_name = f"crucible-mcp-service-{uuid.uuid4()}"
+
+        with tempfile.TemporaryDirectory() as directory:
+            job_directory = Path(directory) / job_id
+            job_directory.mkdir()
+            outcome_path = job_directory / "supervisor-outcome.json"
+            arguments = supervisor_podman_arguments(
+                container_name=supervisor_name,
+                job_id=job_id,
+                session_id=str(uuid.uuid4()),
+                job_directory=job_directory.resolve(),
+                event_path=(job_directory / "events.jsonl").resolve(),
+                crucible_home=Path(__file__).resolve().parents[2],
+                controller_image=image,
+                operation="run",
+                command=[
+                    "podman",
+                    "run",
+                    "--detach",
+                    "--pull=never",
+                    "--name",
+                    service_name,
+                    f"--cgroup-parent={MCP_SERVICE_CGROUP_PARENT}",
+                    image,
+                    "python3",
+                    "-c",
+                    "import time; time.sleep(999999)",
+                ],
+            )
+
+            try:
+                launched = subprocess.run(
+                    [podman, *arguments],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(launched.returncode, 0, launched.stderr)
+
+                deadline = time.monotonic() + 30
+                while not outcome_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertTrue(
+                    outcome_path.exists(), "supervisor did not write its outcome"
+                )
+                outcome = json.loads(outcome_path.read_text(encoding="utf-8"))
+                self.assertEqual(outcome["operation"], "run")
+                self.assertEqual(outcome["exit_code"], 0)
+
+                running = subprocess.run(
+                    [
+                        podman,
+                        "inspect",
+                        "--format",
+                        "{{.State.Status}}",
+                        service_name,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(running.returncode, 0, running.stderr)
+                self.assertEqual(running.stdout.strip(), "running")
+
+                cgroup_path = subprocess.run(
+                    [
+                        podman,
+                        "inspect",
+                        "--format",
+                        "{{.State.CgroupPath}}",
+                        service_name,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(cgroup_path.returncode, 0, cgroup_path.stderr)
+                self.assertIn(MCP_SERVICE_CGROUP_PARENT, cgroup_path.stdout)
+            finally:
+                for container_name in (service_name, supervisor_name):
+                    subprocess.run(
+                        [podman, "rm", "-f", container_name],
+                        capture_output=True,
+                        timeout=30,
+                        check=False,
+                    )
 
 
 class TestRequestHandlerDisconnect(unittest.TestCase):

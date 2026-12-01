@@ -61,6 +61,10 @@ def run_job(
 
     try:
         with log_path.open("ab") as log:
+            # The supervisor container is launched with --pid=host, and
+            # host_context_command preserves that namespace. This is essential
+            # for detached services: their launching Podman client must remain
+            # a host-PID process rather than enter another PID namespace.
             result = subprocess.run(
                 host_context_command(command, str(working_directory)),
                 cwd="/",

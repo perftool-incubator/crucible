@@ -60,6 +60,16 @@ class TestHostContext(unittest.TestCase):
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/custom/bin",
         )
 
+    def test_command_preserves_the_caller_pid_namespace(self):
+        command = host_context_command(["/usr/bin/true"], "/")
+
+        self.assertFalse(
+            any(
+                argument == "--pid" or argument.startswith("--pid=")
+                for argument in command[1:]
+            )
+        )
+
     def test_host_bridge_command_uses_the_private_socket_client(self):
         command = host_bridge_command(
             ["podman", "wait", "crucible-mcp-job-123"],
