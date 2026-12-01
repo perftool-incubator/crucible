@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from crucible_mcp.host import HOST_PROC_MOUNT, MCP_SERVICE_CGROUP_PARENT
+from crucible_mcp.host import MCP_SERVICE_CGROUP_PARENT
 from crucible_mcp.host_bridge import (
     BridgeRequestError,
     HostCommandPolicy,
@@ -55,11 +55,10 @@ class TestHostCommandPolicy(unittest.TestCase):
             child = [str(self.home / "bin" / "crucible"), "run", str(self.run_file)]
         return [
             "podman", "run", "--detach", "--rm", "--pull=never", "--name", name,
-            "--user=0:0",
-            "--cgroups=disabled",
+            "--cgroup-parent=crucible-mcp.slice",
             "--label", f"io.crucible.mcp.job-id={self.job_id}", "--label",
-            "io.crucible.mcp.supervisor=true", "--privileged", "--ipc=host",
-            "--net=host", "--security-opt=label=disable", HOST_PROC_MOUNT,
+            "io.crucible.mcp.supervisor=true", "--privileged", "--pid=host",
+            "--ipc=host", "--net=host", "--security-opt=label=disable",
             f"--mount=type=bind,source={self.job_directory.resolve()},destination=/job",
             f"--mount=type=bind,source={self.home.resolve()},destination={self.home.resolve()}",
             "--env", f"PYTHONPATH={self.home.resolve() / 'mcp'}", "--env",

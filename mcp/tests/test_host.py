@@ -32,29 +32,6 @@ class TestHostContext(unittest.TestCase):
             ],
         )
 
-    def test_command_can_use_a_bind_mounted_host_proc_tree(self):
-        command = host_context_command(
-            ["/opt/crucible/bin/crucible", "run", "/var/lib/crucible/run-file.json"],
-            "/opt/crucible",
-            host_proc_root="/hostproc",
-        )
-
-        self.assertEqual(
-            command,
-            [
-                "nsenter",
-                "--mount=/hostproc/1/ns/mnt",
-                "--cgroup=/hostproc/1/ns/cgroup",
-                "--net=/hostproc/1/ns/net",
-                "--root=/hostproc/1/root",
-                "--wdns=/opt/crucible",
-                "--",
-                "/opt/crucible/bin/crucible",
-                "run",
-                "/var/lib/crucible/run-file.json",
-            ],
-        )
-
     def test_environment_uses_host_podman_but_can_preserve_job_correlation(self):
         source = {
             "CONTAINER_HOST": "unix:///container/podman.sock",

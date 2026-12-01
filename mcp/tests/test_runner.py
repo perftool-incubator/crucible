@@ -172,10 +172,9 @@ class TestRunManager(unittest.TestCase):
         )
         self.assertIn("--detach", launched_command)
         self.assertIn("--rm", launched_command)
-        self.assertIn("--user=0:0", launched_command)
-        self.assertIn("--cgroups=disabled", launched_command)
-        self.assertNotIn("--pid=host", launched_command)
-        self.assertIn("--mount=type=bind,source=/proc,destination=/hostproc", launched_command)
+        self.assertIn("--pid=host", launched_command)
+        self.assertIn("--cgroup-parent=crucible-mcp.slice", launched_command)
+        self.assertNotIn("--cgroups=disabled", launched_command)
         self.assertIn("CRUCIBLE_MCP_CGROUP_PARENT=crucible-mcp.slice", launched_command)
         self.assertIn(
             f"--mount=type=bind,source={job_directory.resolve()},destination=/job",

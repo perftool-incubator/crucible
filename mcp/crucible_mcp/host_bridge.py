@@ -22,7 +22,6 @@ import uuid
 from typing import Any
 
 from .host import (
-    HOST_PROC_MOUNT,
     MCP_SERVICE_CGROUP_PARENT,
     host_context_command,
     host_context_environment,
@@ -185,11 +184,10 @@ class HostCommandPolicy:
         # adding an argument cannot silently shift an index.
         expected = [
             "podman", "run", "--detach", "--rm", "--pull=never", "--name", command[6],
-            "--user=0:0",
-            "--cgroups=disabled",
+            f"--cgroup-parent={MCP_SERVICE_CGROUP_PARENT}",
             "--label", f"io.crucible.mcp.job-id={job_id}", "--label",
-            "io.crucible.mcp.supervisor=true", "--privileged", "--ipc=host",
-            "--net=host", "--security-opt=label=disable", HOST_PROC_MOUNT,
+            "io.crucible.mcp.supervisor=true", "--privileged", "--pid=host",
+            "--ipc=host", "--net=host", "--security-opt=label=disable",
             _SUPERVISOR_JOB_MOUNT_SLOT,
             f"--mount=type=bind,source={self.home},destination={self.home}",
             "--env", f"PYTHONPATH={self.home / 'mcp'}", "--env",

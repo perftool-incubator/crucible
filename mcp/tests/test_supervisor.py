@@ -51,7 +51,6 @@ class TestSupervisor(unittest.TestCase):
             host_context_command(
                 ["/opt/crucible/bin/crucible", "run", "/tmp/run-file.json"],
                 "/opt/crucible",
-                host_proc_root="/hostproc",
             ),
         )
         self.assertEqual(

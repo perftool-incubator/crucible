@@ -272,13 +272,9 @@ includes `crucible run`, local post-processing and indexing, archive and
 unarchive, and indexed-result deletion. The CLI therefore sees the same
 Crucible checkout, configuration, filesystem, and Podman store as a host CLI
 invocation; the job supervisor does not create a nested Podman store.
-The supervisor container itself is launched with `--cgroups=disabled`, so its
-transient cgroup does not become the owner of service lifetimes or bind mounts.
-Podman requires a private PID namespace for a container without a cgroup, so
-the launch does not use `--pid=host`; instead, it bind-mounts the host `/proc`
-tree at `/hostproc`, and the supervisor enters the host namespaces through
-`/hostproc/1`. The supervisor is explicitly run as UID 0 so it can open the
-host init process's namespace files.
+The supervisor container itself uses the same fixed `crucible-mcp.slice`
+cgroup parent. Its own transient cgroup is therefore a child of that durable
+slice rather than an owner of service lifetimes or bind mounts.
 Dependencies are started by that host-side CLI process and use the normal
 readiness checks. Containers created by an MCP host-side CLI process use the
 fixed `crucible-mcp.slice` cgroup parent (passed as
