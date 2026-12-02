@@ -103,6 +103,7 @@ def supervisor_podman_arguments(
         "--pull=never",
         "--name",
         container_name,
+        f"--cgroup-parent={MCP_SERVICE_CGROUP_PARENT}",
         "--label",
         f"io.crucible.mcp.job-id={job_id}",
         "--label",

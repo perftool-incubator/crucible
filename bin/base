@@ -2895,6 +2895,10 @@ container_common_args+=("--security-opt=label=disable")
 # removed when either transient container exits.
 if [ -n "${CRUCIBLE_MCP_CGROUP_PARENT:-}" ]; then
     container_common_args+=("--cgroup-parent=${CRUCIBLE_MCP_CGROUP_PARENT}")
+    # conmon must not join the transient supervisor's cgroup. Keeping conmon
+    # outside that cgroup allows the durable service cgroup to survive after
+    # the supervisor exits.
+    container_common_args+=("--cgroups=no-conmon")
 fi
 
 # The MCP listener only sees its configured data paths and the private host

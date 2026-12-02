@@ -55,6 +55,7 @@ class TestSSHAgentService(unittest.TestCase):
             'container_common_args+=("--cgroup-parent=${CRUCIBLE_MCP_CGROUP_PARENT}")',
             base,
         )
+        self.assertIn('container_common_args+=("--cgroups=no-conmon")', base)
 
     def test_listener_arguments_use_canonical_mount_paths(self):
         base = (self.repository / "bin/base").read_text(encoding="utf-8")

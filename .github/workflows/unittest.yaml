@@ -29,3 +29,40 @@ jobs:
         run: |
           source .venv/bin/activate
           PYTHONPATH=mcp python3 -m unittest discover -s mcp/tests -p "test_*.py" -v
+
+  mcp-rootful:
+    runs-on: [ self-hosted, aws-cloud-1 ]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Pull MCP runtime image
+        run: sudo -n podman pull quay.io/crucible/controller:latest
+
+      - name: Run rootful MCP supervisor durability test
+        working-directory: ${{ github.workspace }}/mcp/tests
+        run: |
+          sudo -n env PYTHONDONTWRITEBYTECODE=1 \
+            PYTHONPATH=${{ github.workspace }}/mcp \
+            CRUCIBLE_MCP_RUNTIME_IMAGE=quay.io/crucible/controller:latest \
+            python3 - <<'PY'
+          import unittest
+
+          test_name = (
+              "test_host_bridge.TestSupervisorRuntime."
+              "test_generated_supervisor_launch_keeps_service_running_after_supervisor_exit"
+          )
+          suite = unittest.defaultTestLoader.loadTestsFromName(test_name)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun != 1:
+              raise SystemExit(
+                  f"expected exactly one rootful test, ran {result.testsRun}"
+              )
+          if result.skipped:
+              reasons = "; ".join(
+                  f"{test}: {reason}" for test, reason in result.skipped
+              )
+              raise SystemExit(f"required rootful test was skipped: {reasons}")
+          if not result.wasSuccessful():
+              raise SystemExit(1)
+          PY
