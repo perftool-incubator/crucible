@@ -307,6 +307,56 @@ class TestHostCommandPolicy(unittest.TestCase):
     Path("/run/systemd/system").is_dir(), "systemd is required for cgroups"
 )
 class TestSupervisorRuntime(unittest.TestCase):
+    def _wait_for_supervisor_removal(self, podman: str, supervisor_name: str):
+        waited = subprocess.run(
+            [podman, "wait", supervisor_name],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if waited.returncode == 0:
+            self.assertEqual(waited.stdout.strip(), "0", waited.stderr)
+        else:
+            existed = subprocess.run(
+                [
+                    podman,
+                    "inspect",
+                    "--format",
+                    "{{.Id}}",
+                    supervisor_name,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertNotEqual(
+                existed.returncode,
+                0,
+                waited.stderr,
+            )
+
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            exists = subprocess.run(
+                [
+                    podman,
+                    "inspect",
+                    "--format",
+                    "{{.Id}}",
+                    supervisor_name,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if exists.returncode != 0:
+                return
+            time.sleep(0.1)
+        self.fail("supervisor container was not removed after exit")
+
     def test_generated_supervisor_launch_keeps_service_running_after_supervisor_exit(
         self,
     ):
@@ -366,6 +416,7 @@ class TestSupervisorRuntime(unittest.TestCase):
                 outcome = json.loads(outcome_path.read_text(encoding="utf-8"))
                 self.assertEqual(outcome["operation"], "run")
                 self.assertEqual(outcome["exit_code"], 0)
+                self._wait_for_supervisor_removal(podman, supervisor_name)
 
                 running = subprocess.run(
                     [
