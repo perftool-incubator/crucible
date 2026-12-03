@@ -172,6 +172,8 @@ class TestRunManager(unittest.TestCase):
         )
         self.assertIn("--detach", launched_command)
         self.assertIn("--rm", launched_command)
+        self.assertIn("--pid=host", launched_command)
+        self.assertIn("--cgroup-parent=crucible-mcp.slice", launched_command)
         self.assertNotIn("--cgroups=disabled", launched_command)
         self.assertIn("CRUCIBLE_MCP_CGROUP_PARENT=crucible-mcp.slice", launched_command)
         self.assertIn(

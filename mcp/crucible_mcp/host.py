@@ -39,7 +39,12 @@ _HOST_SYSTEM_PATH = (
 def host_context_command(
     command: Sequence[str], working_directory: str = "/"
 ) -> list[str]:
-    """Enter the host namespaces/root before executing a command."""
+    """Enter the host namespaces/root before executing a command.
+
+    PID namespace entry is deliberately omitted. Supervisor callers launch
+    with ``--pid=host``, and preserving that namespace keeps service-launching
+    Podman clients in the host PID namespace.
+    """
 
     return [
         "nsenter",
