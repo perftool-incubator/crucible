@@ -568,6 +568,19 @@ function stop_opensearch() {
     return ${RC}
 }
 
+function cdm_server_health_check() {
+    local cdm_server_port="${1}"
+    local cdm_status_cmd="curl --silent --show-error --stderr --max-time 5 -X GET localhost:${cdm_server_port}/health"
+    local pod_name=crucible-cdm-server-status-check-${SESSION_ID}-$(uuidgen)
+    local status_check
+
+    status_check=$(${podman_run} --name ${pod_name} "${container_common_args[@]}" "${container_non_service_args[@]}" ${CRUCIBLE_CONTROLLER_IMAGE} ${cdm_status_cmd})
+    if echo "${status_check}" | grep -q '"status":"OK"'; then
+        return 0
+    fi
+    return 1
+}
+
 function start_cdm_server() {
     local RC=0 cdm_server_cmd cdm_query_opt cdm_server_port actual_port
 
@@ -600,12 +613,9 @@ function start_cdm_server() {
             local cdm_available=0
             local cdm_count=1
             local cdm_timeout=120
-            local cdm_status_cmd="curl --silent --show-error --stderr - -X GET localhost:${cdm_server_port}/health"
             echo "Waiting for CDM server to be available (${cdm_timeout} seconds maximum)..."
             while [ ${cdm_available} != 1 -a ${cdm_count} -lt ${cdm_timeout} ]; do
-                local pod_name=crucible-cdm-server-status-check-${SESSION_ID}-$(uuidgen)
-                local status_check=$(${podman_run} --name ${pod_name} "${container_common_args[@]}" "${container_non_service_args[@]}" ${CRUCIBLE_CONTROLLER_IMAGE} ${cdm_status_cmd})
-                if echo "${status_check}" | grep -q '"status":"OK"'; then
+                if cdm_server_health_check "${cdm_server_port}"; then
                     echo "CDM server is online after ${cdm_count} seconds"
                     cdm_available=1
                 else
@@ -620,6 +630,22 @@ function start_cdm_server() {
                 echo "Successfully started CDM server on port ${cdm_server_port}"
             fi
         fi
+    else
+        # A live container does not prove the HTTP service is accepting
+        # requests. The CDM start wrapper can remain alive if its Node
+        # process hangs, so verify health and restart when necessary.
+        if ! cdm_server_health_check "${cdm_server_port}"; then
+            echo "...appears to be running but unhealthy; restarting"
+            stop_cdm_server
+            RC=$?
+            if [ ${RC} != 0 ]; then
+                echo "ERROR: Could not stop unhealthy CDM server"
+                return ${RC}
+            fi
+            start_cdm_server
+            return $?
+        fi
+        echo "...appears to be running"
     fi
     return ${RC}
 }

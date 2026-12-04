@@ -652,6 +652,9 @@ Some services require readiness verification after starting:
 - **OpenSearch**: Two-stage check — first waits for the HTTP
   endpoint to respond, then waits for cluster health to reach
   "yellow" or "green" status
+- **CDM server**: Polls `GET /health` for up to 120 seconds after
+  startup. If an already-running container fails the health probe,
+  `start opensearch` stops and restarts it before returning success.
 - **MCP server**: Authenticated `GET /health` must respond within
   30 seconds. This confirms the MCP HTTP process is serving requests;
   it does not check CDM readiness, endpoint connectivity, or engine-image
