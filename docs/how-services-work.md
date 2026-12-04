@@ -652,6 +652,9 @@ Some services require readiness verification after starting:
 - **OpenSearch**: Two-stage check — first waits for the HTTP
   endpoint to respond, then waits for cluster health to reach
   "yellow" or "green" status
+- **CDM server**: Polls `GET /health` for up to 120 seconds after
+  startup. If an already-running container fails the health probe,
+  `start opensearch` stops and restarts it before returning success.
 - **MCP server**: Authenticated `GET /health` must respond within
   30 seconds. This confirms the MCP HTTP process is serving requests;
   it does not check CDM readiness, endpoint connectivity, or engine-image
@@ -895,18 +898,34 @@ avoid conflicts with the update process:
 
 1. **Check for active runs** — refuse to update if a benchmark
    run is in progress
-2. **Stop systemd image-sourcing** — if the systemd service is
+2. **Snapshot running services** — record the top-level services
+   that are running before the update begins
+3. **Stop systemd image-sourcing** — if the systemd service is
    enabled and active, stop it and set a restart flag
-3. **Stop all container services** — `service_control stop all`
-4. **Perform the update** — git pull, subproject updates,
+4. **Stop all container services** — `service_control stop all`
+5. **Perform the update** — git pull, subproject updates,
    controller image check
-5. **Restart systemd image-sourcing** — if the restart flag
+6. **Restart systemd image-sourcing** — if the restart flag
    exists, restart the service and remove the flag
+7. **Restore the snapshot** — restart only the top-level services
+   that were running before the update, in dependency-safe order
 
 The flag file (`/tmp/.crucible-restart-image-sourcing`)
 persists across the update script's `exec` self-restart,
 ensuring the service is properly restored after the update
 completes.
+
+The running-service snapshot is stored internally at
+`${HOME}/.crucible/update-restart-services` and also survives the
+update script's self-restart.  If a service cannot be restarted,
+`crucible update` reports the failure and exits nonzero after
+attempting to restore the remaining services.
+
+If any update phase fails after services have been stopped, including
+the Crucible git update phase, restoration is attempted before
+`crucible update` exits nonzero.
+
+Snapshot creation also fails if Podman cannot report container status.
 
 ## Logging
 
