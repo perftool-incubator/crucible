@@ -38,7 +38,7 @@ function start_immutable_update_driver() {
     CRUCIBLE_UPDATE_DRIVER="${update_driver}" exec "${update_driver}" "$@"
 }
 
-start_immutable_update_driver "$@"
+start_immutable_update_driver "$@" || exit 1
 
 if [ -n "${CRUCIBLE_UPDATE_DRIVER:-}" ]; then
     trap 'rm -f "${CRUCIBLE_UPDATE_DRIVER}"' EXIT

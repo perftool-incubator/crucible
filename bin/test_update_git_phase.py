@@ -112,6 +112,29 @@ start_immutable_update_driver help
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, "driver-ran\n")
 
+    def test_immutable_driver_bootstrap_failure_aborts_update(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            failing_bin_directory = Path(temporary_directory) / "failing-bin"
+            failing_mktemp = failing_bin_directory / "mktemp"
+            failing_bin_directory.mkdir()
+            failing_mktemp.write_text("#!/bin/sh\nexit 42\n")
+            failing_mktemp.chmod(0o755)
+
+            environment = os.environ.copy()
+            environment["CRUCIBLE_HOME"] = str(REPO_ROOT)
+            environment["PATH"] = f"{failing_bin_directory}{os.pathsep}{environment['PATH']}"
+            result = subprocess.run(
+                [REPO_ROOT / "bin" / "update", "help"],
+                cwd=REPO_ROOT,
+                env=environment,
+                text=True,
+                capture_output=True,
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Could not create immutable update driver", result.stdout)
+            self.assertNotIn("Usage:", result.stdout)
+
     def test_pass2_executes_immutable_driver(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             driver_script = Path(temporary_directory) / "update-driver"
