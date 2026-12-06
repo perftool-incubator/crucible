@@ -79,11 +79,43 @@ function restore_update_services() {
         fi
     fi
 
+    if [ "${CRUCIBLE_UPDATE_LEGACY_TRANSITION:-}" == "1" ]; then
+        unset CRUCIBLE_UPDATE_LEGACY_TRANSITION
+        if [ ! -e "${UPDATE_RESTART_SERVICES_FILE:-}" ]; then
+            echo "WARNING: Legacy update transition did not record the exact running services"
+            echo "WARNING: Restoring the enabled Crucible service set"
+            if ! service_control start all; then
+                echo "ERROR: Could not restore enabled Crucible services after legacy update transition"
+                echo "ERROR: Resolve service failures and run 'crucible start all'"
+                return 1
+            fi
+            return 0
+        fi
+    fi
+
     if ! update_services_restore; then
         restore_rc=1
     fi
 
     return ${restore_rc}
+}
+
+function detect_legacy_update_transition() {
+    local update_target="${1}"
+    local state_file="${UPDATE_RESTART_SERVICES_FILE:-}"
+
+    if [ -z "${state_file}" ]; then
+        return 0
+    fi
+
+    case "${update_target}" in
+        "__all"|"__crucible")
+            if [ -n "${CRUCIBLE_UPDATE_DRIVER:-}" ] && [ ! -e "${state_file}" ]; then
+                echo "WARNING: Legacy update transition detected; running services were not snapshotted"
+                export CRUCIBLE_UPDATE_LEGACY_TRANSITION=1
+            fi
+            ;;
+    esac
 }
 
 function update_crucible_repository() {
@@ -138,6 +170,8 @@ else
 fi
 
 RC=0
+
+detect_legacy_update_transition "${repo}"
 
 if [ -e "${UPDATE_STATUS_FILE}" ]; then
     rm "${UPDATE_STATUS_FILE}" "${UPDATE_STATUS_FILE}.log"

@@ -921,6 +921,17 @@ update script's self-restart.  If a service cannot be restarted,
 `crucible update` reports the failure and exits nonzero after
 attempting to restore the remaining services.
 
+The first update from an installation that predates service snapshots
+is a special transition: the old updater stops services before the new
+code is installed, so it cannot record which services were running.
+The new updater detects that transition and restores the enabled
+service set, equivalent to `crucible start all`, after the update.
+Because the old updater could not record the exact service state, this
+one-time fallback may start enabled services that were previously
+stopped.  If the fallback cannot restore services, `crucible update`
+exits nonzero and asks the user to run `crucible start all` after
+resolving the service failures.
+
 If any update phase fails after services have been stopped, including
 the Crucible git update phase, restoration is attempted before
 `crucible update` exits nonzero.
