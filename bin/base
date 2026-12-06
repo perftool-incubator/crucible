@@ -464,7 +464,7 @@ function stop_image_sourcing() {
     return ${RC}
 }
 
-function start_opensearch() {
+function start_opensearch_without_cdm() {
     local opensearch_available count status_check opensearch_timeout pod_name
     local opensearch_start_cmd opensearch_status_cmd common_container_args
     local RC=0 stage
@@ -517,28 +517,26 @@ function start_opensearch() {
             else
                 echo "Successfully started OpenSearch"
                 RC=0
-                # Start the CDM server companion service
-                start_cdm_server
-                local CDM_RC=$?
-                if [ ${CDM_RC} != 0 ]; then
-                    echo "WARNING: OpenSearch started but CDM server failed to start"
-                    RC=${CDM_RC}
-                fi
             fi
         fi
-    else
-        # OpenSearch was already running -- still need to check the CDM
-        # server companion service, since it's tracked as a separate
-        # container and may have been stopped (or never started)
-        # independently of OpenSearch. start_cdm_server() is a no-op if
-        # it's already running.
+    fi
+    return ${RC}
+}
+
+function start_opensearch() {
+    local RC
+
+    start_opensearch_without_cdm
+    RC=$?
+    if [ ${RC} -eq 0 ]; then
         start_cdm_server
         local CDM_RC=$?
         if [ ${CDM_RC} != 0 ]; then
-            echo "WARNING: OpenSearch already running but CDM server failed to start"
+            echo "WARNING: OpenSearch running but CDM server failed to start"
             RC=${CDM_RC}
         fi
     fi
+
     return ${RC}
 }
 

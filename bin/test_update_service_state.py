@@ -62,6 +62,10 @@ function mktemp() {
 
     def restore_body(self):
         return """
+function start_opensearch_without_cdm() {
+    printf 'standalone opensearch\\n' >> "${SERVICE_LOG}"
+}
+
 function service_control() {
     printf '%s\\n' "${*}" >> "${SERVICE_LOG}"
     case "${2}" in
@@ -274,6 +278,43 @@ update_service_running image-sourcing
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(os.path.exists(service_log))
             self.assertTrue(os.path.exists(state_file))
+
+    def test_restore_opensearch_without_cdm(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            state_file = os.path.join(temporary_directory, "services")
+            service_log = os.path.join(temporary_directory, "service-log")
+            with open(state_file, "w") as state:
+                state.write("opensearch\n")
+
+            result = self.run_helper(
+                self.restore_body(),
+                {"STATE": state_file, "SERVICE_LOG": service_log},
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(service_log) as log:
+                self.assertEqual(log.read(), "standalone opensearch\n")
+            self.assertFalse(os.path.exists(state_file))
+
+    def test_restore_opensearch_and_cdm_server_in_canonical_order(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            state_file = os.path.join(temporary_directory, "services")
+            service_log = os.path.join(temporary_directory, "service-log")
+            with open(state_file, "w") as state:
+                state.write("cdm-server\nopensearch\n")
+
+            result = self.run_helper(
+                self.restore_body(),
+                {"STATE": state_file, "SERVICE_LOG": service_log},
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(service_log) as log:
+                self.assertEqual(
+                    log.read(),
+                    "standalone opensearch\nstart cdm-server\n",
+                )
+            self.assertFalse(os.path.exists(state_file))
 
 
 if __name__ == "__main__":

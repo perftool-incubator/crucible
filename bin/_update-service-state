@@ -228,7 +228,15 @@ function update_services_restore() {
     fi
 
     for service in "${services_to_restore[@]}"; do
-        if ! service_control start "${service}"; then
+        case "${service}" in
+            opensearch)
+                start_opensearch_without_cdm
+                ;;
+            *)
+                service_control start "${service}"
+                ;;
+        esac
+        if [ $? != 0 ]; then
             echo "ERROR: Failed to restart ${service} after update"
             restore_rc=1
         fi
