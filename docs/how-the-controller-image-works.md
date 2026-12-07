@@ -288,10 +288,13 @@ depends on precise tool versions.
 When `crucible update` runs (for `all`, `crucible`, or
 `controller-image` targets):
 
-1. Records the current image ID
-2. Pulls the latest image: `podman pull <image>`
-3. Compares old vs new image ID
-4. If different: removes the old image to free space
+1. Snapshots the top-level services that are currently running
+2. Stops those services and the controller pods
+3. Records the current image ID
+4. Pulls the latest image: `podman pull <image>`
+5. Compares old vs new image ID
+6. If different: removes the old image to free space
+7. Restores only the services that were running before the update
 
 ### Shared-across-releases implication
 

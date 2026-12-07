@@ -652,6 +652,9 @@ Some services require readiness verification after starting:
 - **OpenSearch**: Two-stage check — first waits for the HTTP
   endpoint to respond, then waits for cluster health to reach
   "yellow" or "green" status
+- **CDM server**: Polls `GET /health` for up to 120 seconds after
+  startup. If an already-running container fails the health probe,
+  `start cdm-server` stops and restarts it before returning success.
 - **MCP server**: Authenticated `GET /health` must respond within
   30 seconds. This confirms the MCP HTTP process is serving requests;
   it does not check CDM readiness, endpoint connectivity, or engine-image
@@ -895,18 +898,53 @@ avoid conflicts with the update process:
 
 1. **Check for active runs** — refuse to update if a benchmark
    run is in progress
-2. **Stop systemd image-sourcing** — if the systemd service is
+2. **Snapshot running services** — record the top-level services
+   that are running before the update begins
+3. **Stop systemd image-sourcing** — if the systemd service is
    enabled and active, stop it and set a restart flag
-3. **Stop all container services** — `service_control stop all`
-4. **Perform the update** — git pull, subproject updates,
+4. **Stop all container services** — `service_control stop all`
+5. **Perform the update** — git pull, subproject updates,
    controller image check
-5. **Restart systemd image-sourcing** — if the restart flag
+6. **Restart systemd image-sourcing** — if the restart flag
    exists, restart the service and remove the flag
+7. **Restore the snapshot** — restart only the top-level services
+   that were running before the update, in dependency-safe order
 
 The flag file (`/tmp/.crucible-restart-image-sourcing`)
 persists across the update script's `exec` self-restart,
 ensuring the service is properly restored after the update
 completes.
+
+The running-service snapshot is stored internally at
+`${HOME}/.crucible/update-restart-services` and also survives the
+update script's self-restart.  If a service cannot be restarted,
+`crucible update` reports the failure, prints the corresponding
+`crucible start <service>` recovery command, continues restoring the
+remaining services, and retains the complete snapshot for a later
+update retry.  The snapshot is removed only after every recorded
+service has restarted successfully.
+
+The first update from an installation that predates service snapshots
+is a special transition: the old updater stops services before the new
+code is installed, so it cannot record which services were running.
+The new updater detects that transition and restores the enabled
+service set, equivalent to `crucible start all`, after the update.
+Because the old updater could not record the exact service state, this
+one-time fallback may start enabled services that were previously
+stopped.  If the fallback cannot restore services, `crucible update`
+exits nonzero and asks the user to run `crucible start all` after
+resolving the service failures.
+
+If the systemd image-sourcing restart fails, the restart flag remains
+in place and `crucible update` exits nonzero even when the legacy
+container-service fallback succeeds.  A later update retries the
+systemd service.
+
+If any update phase fails after services have been stopped, including
+the Crucible git update phase, restoration is attempted before
+`crucible update` exits nonzero.
+
+Snapshot creation also fails if Podman cannot report container status.
 
 ## Logging
 

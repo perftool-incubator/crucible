@@ -16,8 +16,42 @@ if [ ! -e $CRUCIBLE_HOME ]; then
     exit 1
 fi
 
+function start_immutable_update_driver() {
+    if [ -n "${CRUCIBLE_UPDATE_DRIVER:-}" ]; then
+        return 0
+    fi
+
+    local update_driver
+    update_driver=$(mktemp)
+    if [ $? -ne 0 ]; then
+        echo "ERROR: Could not create immutable update driver"
+        return 1
+    fi
+
+    # The driver is copied before the git update on purpose.  Bash cannot
+    # safely continue executing a script that git rewrites in place, so later
+    # passes run this pre-update driver while sourcing post-update helpers.
+    # This keeps the update process immutable at the cost of delaying new
+    # update-driver logic until the following update.
+    if ! cp -a "${CRUCIBLE_HOME}/bin/update" "${update_driver}" ||
+       ! chmod 700 "${update_driver}"; then
+        rm -f "${update_driver}"
+        echo "ERROR: Could not prepare immutable update driver"
+        return 1
+    fi
+
+    CRUCIBLE_UPDATE_DRIVER="${update_driver}" exec "${update_driver}" "$@"
+}
+
+start_immutable_update_driver "$@" || exit 1
+
+if [ -n "${CRUCIBLE_UPDATE_DRIVER:-}" ]; then
+    trap 'rm -f "${CRUCIBLE_UPDATE_DRIVER}"' EXIT
+fi
+
 source ${CRUCIBLE_HOME}/bin/base
 source ${CRUCIBLE_HOME}/bin/jqlib
+source ${CRUCIBLE_HOME}/bin/_update-service-state
 
 REPO_FILE=${CRUCIBLE_HOME}/config/repos.json
 
@@ -39,6 +73,104 @@ function help() {
     echo
 }
 
+function restore_update_services() {
+    local restore_rc=0
+    local image_sourcing_restart_file="${UPDATE_RESTART_IMAGE_SOURCING_FILE:-/tmp/.crucible-restart-image-sourcing}"
+
+    if [ -f "${image_sourcing_restart_file}" ]; then
+        echo "Restarting crucible-image-sourcing systemd service after update..."
+        if systemctl start crucible-image-sourcing; then
+            if ! rm -f "${image_sourcing_restart_file}"; then
+                echo "ERROR: Could not remove crucible-image-sourcing restart flag"
+                restore_rc=1
+            fi
+        else
+            echo "ERROR: Could not restart crucible-image-sourcing systemd service"
+            restore_rc=1
+        fi
+    fi
+
+    if [ "${CRUCIBLE_UPDATE_LEGACY_TRANSITION:-}" == "1" ]; then
+        unset CRUCIBLE_UPDATE_LEGACY_TRANSITION
+        if [ ! -e "${UPDATE_RESTART_SERVICES_FILE:-}" ]; then
+            echo "WARNING: Legacy update transition did not record the exact running services"
+            echo "WARNING: Restoring the enabled Crucible service set"
+            if ! service_control start all; then
+                echo "ERROR: Could not restore enabled Crucible services after legacy update transition"
+                echo "ERROR: Resolve service failures and run 'crucible start all'"
+                return 1
+            fi
+            return ${restore_rc}
+        fi
+    fi
+
+    if ! update_services_restore; then
+        restore_rc=1
+    fi
+
+    return ${restore_rc}
+}
+
+function detect_legacy_update_transition() {
+    local update_target="${1}"
+    local state_file="${UPDATE_RESTART_SERVICES_FILE:-}"
+
+    if [ -z "${state_file}" ]; then
+        return 0
+    fi
+
+    case "${update_target}" in
+        "__all"|"__crucible")
+            if [ -n "${CRUCIBLE_UPDATE_DRIVER:-}" ] && [ ! -e "${state_file}" ]; then
+                echo "WARNING: Legacy update transition detected; running services were not snapshotted"
+                export CRUCIBLE_UPDATE_LEGACY_TRANSITION=1
+            fi
+            ;;
+    esac
+}
+
+function update_crucible_repository() {
+    local repo="${1}"
+    local temporary_script
+
+    if ! pushd "${CRUCIBLE_HOME}" > /dev/null; then
+        echo "ERROR: failed to pushd to ${CRUCIBLE_HOME}"
+        restore_update_services
+        return 1
+    fi
+
+    temporary_script=$(mktemp)
+    if [ $? -ne 0 ]; then
+        popd > /dev/null
+        restore_update_services
+        return 1
+    fi
+
+    if ! cp -a "${CRUCIBLE_HOME}/bin/_update-git" "${temporary_script}"; then
+        rm -f "${temporary_script}"
+        popd > /dev/null
+        restore_update_services
+        return 1
+    fi
+
+    # Run the copied updater as a child so a git-phase failure can be caught
+    # here and restore services before this process exits.
+    if ! "${temporary_script}" crucible; then
+        rm -f "${temporary_script}"
+        popd > /dev/null
+        restore_update_services
+        return 1
+    fi
+
+    rm -f "${temporary_script}"
+    popd > /dev/null
+    return 0
+}
+
+function run_crucible_update_pass2() {
+    exec "${CRUCIBLE_UPDATE_DRIVER}" "__${1}"
+}
+
 if [ "$1" == "help" ]; then
     help
     exit
@@ -49,6 +181,8 @@ else
 fi
 
 RC=0
+
+detect_legacy_update_transition "${repo}"
 
 if [ -e "${UPDATE_STATUS_FILE}" ]; then
     rm "${UPDATE_STATUS_FILE}" "${UPDATE_STATUS_FILE}.log"
@@ -67,6 +201,11 @@ fi
 
 case "${repo}" in
     "all"|"crucible"|"controller-image")
+        if ! update_services_save; then
+            echo "ERROR: Could not snapshot running Crucible services"
+            exit 1
+        fi
+
         if systemctl is-enabled crucible-image-sourcing &>/dev/null &&
            systemctl is-active crucible-image-sourcing &>/dev/null; then
             echo "Stopping crucible-image-sourcing systemd service for update..."
@@ -83,6 +222,9 @@ case "${repo}" in
         if [ ${RC} -eq 1 ]; then
             echo
             echo "ERROR: Failed to stop one or more Crucible services"
+            if ! restore_update_services; then
+                RC=1
+            fi
             exit 1
         fi
         ;;
@@ -107,21 +249,11 @@ case "${repo}" in
         # ensure that updates can be done to the crucible repository
         # in a manner which does not break the update process
 
-        if pushd ${CRUCIBLE_HOME} > /dev/null; then
-            # create and execute a temporary script so that changes to the
-            # "real" script do not break the updating process while it is
-            # running -- ie. handle bash does not behave when the script
-            # is changed while it is running
-            TMP_SCRIPT=$(mktemp)
-            cp -a ${CRUCIBLE_HOME}/bin/_update-git ${TMP_SCRIPT}
-            echo "rm ${TMP_SCRIPT}" >> ${TMP_SCRIPT}
-            echo "exec ${CRUCIBLE_HOME}/bin/update __${repo}" >> ${TMP_SCRIPT}
-
-            exec ${TMP_SCRIPT} crucible
-        else
-            echo "ERROR: failed to pushd to ${CRUCIBLE_HOME}"
+        if ! update_crucible_repository "${repo}"; then
             exit 1
         fi
+
+        run_crucible_update_pass2 "${repo}"
         ;;
 esac
 
@@ -231,10 +363,8 @@ ${CRUCIBLE_HOME}/bin/repo info
 echo
 ${CRUCIBLE_HOME}/bin/repo config show
 
-if [ -f /tmp/.crucible-restart-image-sourcing ]; then
-    rm -f /tmp/.crucible-restart-image-sourcing
-    echo "Restarting crucible-image-sourcing systemd service after update..."
-    systemctl start crucible-image-sourcing
+if ! restore_update_services; then
+    RC=1
 fi
 
 if [ ${RC} != 0 ]; then

@@ -4,4 +4,6 @@ config/instances.json
 config/registries.json
 config/valkey_pass
 bin/_logger_lib/__pycache__/
+__pycache__/
+*.py[cod]
 .claude/settings.local.json

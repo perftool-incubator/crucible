@@ -464,7 +464,7 @@ function stop_image_sourcing() {
     return ${RC}
 }
 
-function start_opensearch() {
+function start_opensearch_without_cdm() {
     local opensearch_available count status_check opensearch_timeout pod_name
     local opensearch_start_cmd opensearch_status_cmd common_container_args
     local RC=0 stage
@@ -517,28 +517,26 @@ function start_opensearch() {
             else
                 echo "Successfully started OpenSearch"
                 RC=0
-                # Start the CDM server companion service
-                start_cdm_server
-                local CDM_RC=$?
-                if [ ${CDM_RC} != 0 ]; then
-                    echo "WARNING: OpenSearch started but CDM server failed to start"
-                    RC=${CDM_RC}
-                fi
             fi
         fi
-    else
-        # OpenSearch was already running -- still need to check the CDM
-        # server companion service, since it's tracked as a separate
-        # container and may have been stopped (or never started)
-        # independently of OpenSearch. start_cdm_server() is a no-op if
-        # it's already running.
+    fi
+    return ${RC}
+}
+
+function start_opensearch() {
+    local RC
+
+    start_opensearch_without_cdm
+    RC=$?
+    if [ ${RC} -eq 0 ]; then
         start_cdm_server
         local CDM_RC=$?
         if [ ${CDM_RC} != 0 ]; then
-            echo "WARNING: OpenSearch already running but CDM server failed to start"
+            echo "WARNING: OpenSearch running but CDM server failed to start"
             RC=${CDM_RC}
         fi
     fi
+
     return ${RC}
 }
 
@@ -566,6 +564,47 @@ function stop_opensearch() {
         fi
     fi
     return ${RC}
+}
+
+function cdm_server_health_check() {
+    local cdm_server_port="${1}"
+    local cdm_timeout="${2:-5}"
+    local cdm_status_cmd="curl --silent --show-error --stderr - --max-time ${cdm_timeout} -X GET localhost:${cdm_server_port}/health"
+    local pod_name=crucible-cdm-server-status-check-${SESSION_ID}-$(uuidgen)
+    local status_check
+
+    status_check=$(${podman_run} --name ${pod_name} "${container_common_args[@]}" "${container_non_service_args[@]}" ${CRUCIBLE_CONTROLLER_IMAGE} ${cdm_status_cmd})
+    if echo "${status_check}" | grep -q '"status":"OK"'; then
+        return 0
+    fi
+    return 1
+}
+
+function wait_for_cdm_server() {
+    local cdm_server_port="${1}"
+    local cdm_timeout="${2}"
+    local cdm_available=0
+    local cdm_remaining
+    local cdm_start=${SECONDS}
+    local cdm_deadline=$((cdm_start + cdm_timeout))
+
+    while [ ${cdm_available} != 1 -a ${SECONDS} -lt ${cdm_deadline} ]; do
+        cdm_remaining=$((cdm_deadline - SECONDS))
+        if [ ${cdm_remaining} -gt 5 ]; then
+            cdm_remaining=5
+        fi
+        if cdm_server_health_check "${cdm_server_port}" "${cdm_remaining}"; then
+            echo "CDM server is online after $((SECONDS - cdm_start)) seconds"
+            cdm_available=1
+        else
+            sleep 1
+        fi
+    done
+
+    if [ ${cdm_available} -eq 1 ]; then
+        return 0
+    fi
+    return 1
 }
 
 function start_cdm_server() {
@@ -597,29 +636,31 @@ function start_cdm_server() {
         if [ ${RC} != 0 ]; then
             echo "ERROR: Could not start CDM server"
         else
-            local cdm_available=0
-            local cdm_count=1
             local cdm_timeout=120
-            local cdm_status_cmd="curl --silent --show-error --stderr - -X GET localhost:${cdm_server_port}/health"
             echo "Waiting for CDM server to be available (${cdm_timeout} seconds maximum)..."
-            while [ ${cdm_available} != 1 -a ${cdm_count} -lt ${cdm_timeout} ]; do
-                local pod_name=crucible-cdm-server-status-check-${SESSION_ID}-$(uuidgen)
-                local status_check=$(${podman_run} --name ${pod_name} "${container_common_args[@]}" "${container_non_service_args[@]}" ${CRUCIBLE_CONTROLLER_IMAGE} ${cdm_status_cmd})
-                if echo "${status_check}" | grep -q '"status":"OK"'; then
-                    echo "CDM server is online after ${cdm_count} seconds"
-                    cdm_available=1
-                else
-                    sleep 1
-                fi
-                (( cdm_count += 1 ))
-            done
-            if [ ${cdm_available} -eq 0 ]; then
+            if ! wait_for_cdm_server "${cdm_server_port}" "${cdm_timeout}"; then
                 echo "ERROR: CDM server failed to become available within ${cdm_timeout} seconds"
                 RC=1
             else
                 echo "Successfully started CDM server on port ${cdm_server_port}"
             fi
         fi
+    else
+        # A live container does not prove the HTTP service is accepting
+        # requests. The CDM start wrapper can remain alive if its Node
+        # process hangs, so verify health and restart when necessary.
+        if ! cdm_server_health_check "${cdm_server_port}"; then
+            echo "...appears to be running but unhealthy; restarting"
+            stop_cdm_server
+            RC=$?
+            if [ ${RC} != 0 ]; then
+                echo "ERROR: Could not stop unhealthy CDM server"
+                return ${RC}
+            fi
+            start_cdm_server
+            return $?
+        fi
+        echo "...appears to be running"
     fi
     return ${RC}
 }

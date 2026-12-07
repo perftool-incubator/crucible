@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# -*- mode: sh; indent-tabs-mode: nil; sh-basic-offset: 4 -*-
+# vim: autoindent tabstop=4 shiftwidth=4 expandtab softtabstop=4 filetype=bash
+
+# Service snapshot and restoration helpers for crucible update.  This file is
+# sourced by bin/update after bin/base so the functions below can use the
+# existing service-control and Podman helpers without duplicating them.
+
+UPDATE_SERVICE_CANONICAL=(
+    httpd
+    opensearch
+    valkey
+    cdm-server
+    image-sourcing
+    ssh-agent
+    mcp-server
+)
+
+if [ -z "${UPDATE_RESTART_SERVICES_FILE:-}" ] && [ -n "${USER_STORE:-}" ]; then
+    UPDATE_RESTART_SERVICES_FILE="${USER_STORE}/update-restart-services"
+fi
+
+function update_service_state_validate() {
+    local service="${1}"
+
+    case "${service}" in
+        httpd|opensearch|valkey|cdm-server|image-sourcing|ssh-agent|mcp-server)
+            return 0
+            ;;
+        *)
+            echo "ERROR: Unknown update service '${service}'"
+            return 1
+            ;;
+    esac
+}
+
+function update_service_container_running() {
+    local container_name="${1}"
+    local running_containers
+
+    if ! running_containers=$(${podman_ps} --filter status=running --format '{{.Names}}'); then
+        echo "ERROR: Could not determine whether ${container_name} is running"
+        return 2
+    fi
+    printf '%s\n' "${running_containers}" | grep -qx "${container_name}"
+}
+
+function update_service_running() {
+    local service="${1}"
+    local arch
+    local container_name
+    local container_running_rc
+
+    case "${service}" in
+        httpd|opensearch|valkey|cdm-server|ssh-agent|mcp-server)
+            container_name="crucible-${service}"
+            update_service_container_running "${container_name}"
+            return $?
+            ;;
+        image-sourcing)
+            for arch in $(get_image_sourcing_arches); do
+                container_name="crucible-image-sourcing-${arch}"
+                update_service_container_running "${container_name}"
+                container_running_rc=$?
+                if [ ${container_running_rc} -eq 0 ]; then
+                    return 0
+                fi
+                if [ ${container_running_rc} -eq 2 ]; then
+                    return 2
+                fi
+            done
+            update_service_container_running crucible-image-sourcing
+            return $?
+            ;;
+        *)
+            echo "ERROR: Unknown update service '${service}'"
+            return 1
+            ;;
+    esac
+}
+
+function update_service_state_contains() {
+    local service="${1}"
+    local known_service
+
+    for known_service in "${UPDATE_SERVICE_STATE_SERVICES[@]}"; do
+        if [ "${known_service}" == "${service}" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+function update_service_state_load() {
+    local state_file="${1}"
+    local service
+    local known_service
+    local duplicate
+
+    UPDATE_SERVICE_STATE_SERVICES=()
+
+    if [ ! -e "${state_file}" ]; then
+        return 0
+    fi
+    if [ ! -f "${state_file}" ] || [ -L "${state_file}" ]; then
+        echo "ERROR: Update service state must be a regular, non-symlink file"
+        return 1
+    fi
+
+    while IFS= read -r service || [ -n "${service}" ]; do
+        if [ -z "${service}" ]; then
+            continue
+        fi
+        if ! update_service_state_validate "${service}" >/dev/null; then
+            echo "ERROR: Invalid service '${service}' in ${state_file}"
+            return 1
+        fi
+
+        duplicate=0
+        for known_service in "${UPDATE_SERVICE_STATE_SERVICES[@]}"; do
+            if [ "${known_service}" == "${service}" ]; then
+                duplicate=1
+                break
+            fi
+        done
+        if [ ${duplicate} -eq 0 ]; then
+            UPDATE_SERVICE_STATE_SERVICES+=("${service}")
+        fi
+    done < "${state_file}"
+
+    return 0
+}
+
+function update_services_save() {
+    local state_file="${1:-${UPDATE_RESTART_SERVICES_FILE:-}}"
+    local state_directory
+    local temporary_file
+    local service
+    local service_running_rc
+    local -a services_to_save=()
+
+    if [ -z "${state_file}" ]; then
+        echo "ERROR: No update service state file configured"
+        return 1
+    fi
+
+    state_directory=$(dirname "${state_file}")
+    if [ ! -d "${state_directory}" ]; then
+        echo "ERROR: Update service state directory does not exist: ${state_directory}"
+        return 1
+    fi
+
+    if ! update_service_state_load "${state_file}"; then
+        return 1
+    fi
+
+    for service in "${UPDATE_SERVICE_CANONICAL[@]}"; do
+        if update_service_state_contains "${service}"; then
+            services_to_save+=("${service}")
+            continue
+        fi
+
+        update_service_running "${service}"
+        service_running_rc=$?
+        if [ ${service_running_rc} -eq 2 ]; then
+            echo "ERROR: Could not snapshot running Crucible services"
+            return 1
+        elif [ ${service_running_rc} -eq 0 ]; then
+            services_to_save+=("${service}")
+        fi
+    done
+
+    temporary_file=$(mktemp "${state_file}.XXXXXX")
+    if [ $? -ne 0 ]; then
+        return 1
+    fi
+
+    if [ ${#services_to_save[@]} -gt 0 ]; then
+        if ! printf '%s\n' "${services_to_save[@]}" > "${temporary_file}"; then
+            rm -f "${temporary_file}"
+            echo "ERROR: Could not write update service state ${state_file}"
+            return 1
+        fi
+    else
+        if ! : > "${temporary_file}"; then
+            rm -f "${temporary_file}"
+            echo "ERROR: Could not write update service state ${state_file}"
+            return 1
+        fi
+    fi
+
+    if ! chmod 600 "${temporary_file}" ||
+       ! mv -f "${temporary_file}" "${state_file}"; then
+        rm -f "${temporary_file}"
+        echo "ERROR: Could not write update service state ${state_file}"
+        return 1
+    fi
+
+    return 0
+}
+
+function update_services_restore() {
+    local state_file="${1:-${UPDATE_RESTART_SERVICES_FILE:-}}"
+    local service
+    local restore_rc=0
+    local -a services_to_restore=()
+    local -a failed_services=()
+
+    if [ -z "${state_file}" ]; then
+        echo "ERROR: No update service state file configured"
+        return 1
+    fi
+    if [ ! -e "${state_file}" ]; then
+        return 0
+    fi
+
+    if ! update_service_state_load "${state_file}"; then
+        return 1
+    fi
+
+    for service in "${UPDATE_SERVICE_CANONICAL[@]}"; do
+        if update_service_state_contains "${service}"; then
+            services_to_restore+=("${service}")
+        fi
+    done
+
+    if [ ${#services_to_restore[@]} -gt 0 ]; then
+        echo "Restoring Crucible services stopped by update: ${services_to_restore[*]}"
+    fi
+
+    for service in "${services_to_restore[@]}"; do
+        case "${service}" in
+            opensearch)
+                start_opensearch_without_cdm
+                ;;
+            *)
+                service_control start "${service}"
+                ;;
+        esac
+        if [ $? != 0 ]; then
+            echo "ERROR: Failed to restart ${service} after update"
+            failed_services+=("${service}")
+            restore_rc=1
+        fi
+    done
+
+    if [ ${restore_rc} != 0 ]; then
+        for service in "${failed_services[@]}"; do
+            echo "ERROR: Run 'crucible start ${service}' to restart this service, or retry 'crucible update' to restore the retained snapshot"
+        done
+        echo "ERROR: Update service state retained at ${state_file}"
+        return 1
+    fi
+
+    if ! rm -f "${state_file}"; then
+        echo "ERROR: Could not remove update service state ${state_file}"
+        restore_rc=1
+    fi
+
+    return ${restore_rc}
+}
