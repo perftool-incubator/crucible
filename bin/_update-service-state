@@ -204,6 +204,7 @@ function update_services_restore() {
     local service
     local restore_rc=0
     local -a services_to_restore=()
+    local -a failed_services=()
 
     if [ -z "${state_file}" ]; then
         echo "ERROR: No update service state file configured"
@@ -238,9 +239,18 @@ function update_services_restore() {
         esac
         if [ $? != 0 ]; then
             echo "ERROR: Failed to restart ${service} after update"
+            failed_services+=("${service}")
             restore_rc=1
         fi
     done
+
+    if [ ${restore_rc} != 0 ]; then
+        for service in "${failed_services[@]}"; do
+            echo "ERROR: Run 'crucible start ${service}' to restart this service, or retry 'crucible update' to restore the retained snapshot"
+        done
+        echo "ERROR: Update service state retained at ${state_file}"
+        return 1
+    fi
 
     if ! rm -f "${state_file}"; then
         echo "ERROR: Could not remove update service state ${state_file}"

@@ -1,4 +1,3 @@
-import os
 import subprocess
 import tempfile
 import unittest
@@ -120,26 +119,108 @@ start_immutable_update_driver help
 
     def test_immutable_driver_bootstrap_failure_aborts_update(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
-            failing_bin_directory = Path(temporary_directory) / "failing-bin"
-            failing_mktemp = failing_bin_directory / "mktemp"
-            failing_bin_directory.mkdir()
-            failing_mktemp.write_text("#!/bin/sh\nexit 42\n")
-            failing_mktemp.chmod(0o755)
+            crucible_home = Path(temporary_directory) / "crucible-home"
+            bin_directory = crucible_home / "bin"
+            bin_directory.mkdir(parents=True)
+            update_script = bin_directory / "update"
+            update_script.write_text("#!/bin/sh\nprintf 'driver-ran\\n'\n")
+            update_script.chmod(0o755)
 
-            environment = os.environ.copy()
-            environment["CRUCIBLE_HOME"] = str(REPO_ROOT)
-            environment["PATH"] = f"{failing_bin_directory}{os.pathsep}{environment['PATH']}"
+            shell_body = f"""
+CRUCIBLE_HOME="{crucible_home}"
+
+function mktemp() {{
+    return 42
+}}
+
+{self.extract_start_immutable_update_driver()}
+
+start_immutable_update_driver help
+"""
             result = subprocess.run(
-                [REPO_ROOT / "bin" / "update", "help"],
+                ["bash", "-c", shell_body],
                 cwd=REPO_ROOT,
-                env=environment,
                 text=True,
                 capture_output=True,
             )
 
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Could not create immutable update driver", result.stdout)
-            self.assertNotIn("Usage:", result.stdout)
+            self.assertNotIn("driver-ran", result.stdout)
+
+    def test_legacy_fallback_preserves_systemd_restore_failure(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            state_file = Path(temporary_directory) / "services"
+            restart_flag = Path(temporary_directory) / "restart-image-sourcing"
+            restart_flag.write_text("", encoding="utf-8")
+            service_log = Path(temporary_directory) / "service-log"
+            shell_body = f"""
+UPDATE_RESTART_SERVICES_FILE="{state_file}"
+UPDATE_RESTART_IMAGE_SOURCING_FILE="{restart_flag}"
+CRUCIBLE_UPDATE_LEGACY_TRANSITION=1
+
+function systemctl() {{
+    return 1
+}}
+
+function service_control() {{
+    printf '%s\\n' "${{*}}" >> "{service_log}"
+    return 0
+}}
+
+function update_services_restore() {{
+    return 0
+}}
+
+{self.extract_restore_update_services()}
+
+restore_update_services
+"""
+            result = subprocess.run(
+                ["bash", "-c", shell_body],
+                cwd=REPO_ROOT,
+                text=True,
+                capture_output=True,
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Could not restart crucible-image-sourcing", result.stdout)
+            self.assertEqual(service_log.read_text(encoding="utf-8"), "start all\n")
+            self.assertTrue(restart_flag.exists())
+
+    def test_systemd_restore_removes_flag_after_success(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            state_file = Path(temporary_directory) / "services"
+            restart_flag = Path(temporary_directory) / "restart-image-sourcing"
+            restart_flag.write_text("", encoding="utf-8")
+            service_log = Path(temporary_directory) / "service-log"
+            shell_body = f"""
+UPDATE_RESTART_SERVICES_FILE="{state_file}"
+UPDATE_RESTART_IMAGE_SOURCING_FILE="{restart_flag}"
+
+function systemctl() {{
+    return 0
+}}
+
+function update_services_restore() {{
+    printf 'snapshot-restore\\n' >> "{service_log}"
+    return 0
+}}
+
+{self.extract_restore_update_services()}
+
+restore_update_services
+"""
+            result = subprocess.run(
+                ["bash", "-c", shell_body],
+                cwd=REPO_ROOT,
+                text=True,
+                capture_output=True,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(restart_flag.exists())
+            self.assertEqual(service_log.read_text(encoding="utf-8"), "snapshot-restore\n")
 
     def test_pass2_executes_immutable_driver(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

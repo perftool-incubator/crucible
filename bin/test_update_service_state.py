@@ -245,7 +245,7 @@ update_service_running image-sourcing
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("Could not determine whether", result.stdout)
 
-    def test_restore_continues_after_failure_and_removes_state(self):
+    def test_restore_continues_after_failure_and_retains_state(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             state_file = os.path.join(temporary_directory, "services")
             service_log = os.path.join(temporary_directory, "service-log")
@@ -259,8 +259,28 @@ update_service_running image-sourcing
 
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Failed to restart httpd after update", result.stdout)
+            self.assertIn("Run 'crucible start httpd'", result.stdout)
+            self.assertIn("Update service state retained", result.stdout)
             with open(service_log) as log:
                 self.assertEqual(log.read(), "start httpd\nstart mcp-server\n")
+            with open(state_file) as state:
+                self.assertEqual(state.read(), "mcp-server\nhttpd\n")
+
+    def test_restore_removes_state_after_success(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            state_file = os.path.join(temporary_directory, "services")
+            service_log = os.path.join(temporary_directory, "service-log")
+            with open(state_file, "w") as state:
+                state.write("mcp-server\n")
+
+            result = self.run_helper(
+                self.restore_body(),
+                {"STATE": state_file, "SERVICE_LOG": service_log},
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(service_log) as log:
+                self.assertEqual(log.read(), "start mcp-server\n")
             self.assertFalse(os.path.exists(state_file))
 
     def test_restore_rejects_unknown_service_without_starting_services(self):

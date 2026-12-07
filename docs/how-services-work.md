@@ -918,8 +918,11 @@ completes.
 The running-service snapshot is stored internally at
 `${HOME}/.crucible/update-restart-services` and also survives the
 update script's self-restart.  If a service cannot be restarted,
-`crucible update` reports the failure and exits nonzero after
-attempting to restore the remaining services.
+`crucible update` reports the failure, prints the corresponding
+`crucible start <service>` recovery command, continues restoring the
+remaining services, and retains the complete snapshot for a later
+update retry.  The snapshot is removed only after every recorded
+service has restarted successfully.
 
 The first update from an installation that predates service snapshots
 is a special transition: the old updater stops services before the new
@@ -931,6 +934,11 @@ one-time fallback may start enabled services that were previously
 stopped.  If the fallback cannot restore services, `crucible update`
 exits nonzero and asks the user to run `crucible start all` after
 resolving the service failures.
+
+If the systemd image-sourcing restart fails, the restart flag remains
+in place and `crucible update` exits nonzero even when the legacy
+container-service fallback succeeds.  A later update retries the
+systemd service.
 
 If any update phase fails after services have been stopped, including
 the Crucible git update phase, restoration is attempted before

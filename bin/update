@@ -28,6 +28,11 @@ function start_immutable_update_driver() {
         return 1
     fi
 
+    # The driver is copied before the git update on purpose.  Bash cannot
+    # safely continue executing a script that git rewrites in place, so later
+    # passes run this pre-update driver while sourcing post-update helpers.
+    # This keeps the update process immutable at the cost of delaying new
+    # update-driver logic until the following update.
     if ! cp -a "${CRUCIBLE_HOME}/bin/update" "${update_driver}" ||
        ! chmod 700 "${update_driver}"; then
         rm -f "${update_driver}"
@@ -70,11 +75,17 @@ function help() {
 
 function restore_update_services() {
     local restore_rc=0
+    local image_sourcing_restart_file="${UPDATE_RESTART_IMAGE_SOURCING_FILE:-/tmp/.crucible-restart-image-sourcing}"
 
-    if [ -f /tmp/.crucible-restart-image-sourcing ]; then
-        rm -f /tmp/.crucible-restart-image-sourcing
+    if [ -f "${image_sourcing_restart_file}" ]; then
         echo "Restarting crucible-image-sourcing systemd service after update..."
-        if ! systemctl start crucible-image-sourcing; then
+        if systemctl start crucible-image-sourcing; then
+            if ! rm -f "${image_sourcing_restart_file}"; then
+                echo "ERROR: Could not remove crucible-image-sourcing restart flag"
+                restore_rc=1
+            fi
+        else
+            echo "ERROR: Could not restart crucible-image-sourcing systemd service"
             restore_rc=1
         fi
     fi
@@ -89,7 +100,7 @@ function restore_update_services() {
                 echo "ERROR: Resolve service failures and run 'crucible start all'"
                 return 1
             fi
-            return 0
+            return ${restore_rc}
         fi
     fi
 
