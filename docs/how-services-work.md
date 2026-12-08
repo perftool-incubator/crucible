@@ -96,6 +96,11 @@ from the crucible result directory (`/var/lib/crucible`) and
 includes transparent decompression of `.xz` files for
 in-browser viewing.
 
+`crucible start httpd` serializes concurrent callers with a start lock
+and waits for an HTTP response before returning success. Any 2xx, 3xx,
+or 4xx response confirms that the server is accepting requests; a
+transport failure or 5xx response does not.
+
 ### Image-sourcing
 
 The source-images-service builds container images for
@@ -680,6 +685,9 @@ Some services require readiness verification after starting:
 - **CDM server**: Polls `GET /health` for up to 120 seconds after
   startup. If an already-running container fails the health probe,
   `start cdm-server` stops and restarts it before returning success.
+- **httpd**: Retries an HTTP request for up to 60 seconds, for both
+  newly started and already-running containers, and accepts any 2xx,
+  3xx, or 4xx response as readiness
 - **MCP server**: Authenticated `GET /health` must respond within
   30 seconds. This confirms the MCP HTTP process is serving requests;
   it does not check CDM readiness, endpoint connectivity, or engine-image

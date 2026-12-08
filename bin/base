@@ -211,7 +211,95 @@ function find_available_port() {
     return 1
 }
 
+function stop_httpd() {
+    local RC=0 httpd_port
+
+    httpd_port=$(jq_query ${SERVICES_CFG} '.httpd.port')
+
+    echo -n "Checking for httpd"
+    if podman_running crucible-httpd; then
+        close_firewall_port ${httpd_port} tcp
+        ${podman_stop} crucible-httpd > /dev/null
+        RC=$?
+        if [ ${RC} != 0 ]; then
+            echo "ERROR: Could not stop httpd"
+        else
+            echo "Successfully stopped httpd"
+        fi
+    fi
+    return ${RC}
+}
+
+function httpd_health_check() {
+    local httpd_port="${1}"
+    local httpd_check_timeout="${2:-5}"
+    local httpd_status_cmd
+    local pod_name status_check
+
+    httpd_status_cmd="curl --silent --show-error --max-time ${httpd_check_timeout} --output /dev/null --write-out '%{http_code}' localhost:${httpd_port}/ 2>/dev/null"
+    pod_name=crucible-httpd-status-check-${SESSION_ID}-$(uuidgen)
+    status_check=$(${podman_run} --name ${pod_name} "${container_common_args[@]}" "${container_non_service_args[@]}" ${CRUCIBLE_CONTROLLER_IMAGE} /bin/bash -c "${httpd_status_cmd}")
+    case "${status_check}" in
+        [234][0-9][0-9])
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+function wait_for_httpd() {
+    local httpd_port="${1}"
+    local httpd_timeout="${2:-60}"
+    local httpd_start=${SECONDS}
+    local httpd_deadline=$((httpd_start + httpd_timeout))
+    local httpd_check_timeout
+
+    while [ ${SECONDS} -lt ${httpd_deadline} ]; do
+        httpd_check_timeout=$((httpd_deadline - SECONDS))
+        if [ ${httpd_check_timeout} -gt 5 ]; then
+            httpd_check_timeout=5
+        fi
+        if httpd_health_check "${httpd_port}" "${httpd_check_timeout}"; then
+            echo "httpd is online after $((SECONDS - httpd_start)) seconds"
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 function start_httpd() {
+    local httpd_lock_file httpd_lock_fd
+    local RC=0
+
+    httpd_lock_file="${var_crucible}/httpd.start.lock"
+    if ! mkdir -p "${var_crucible}" || ! exec {httpd_lock_fd}>"${httpd_lock_file}"; then
+        echo "ERROR: Could not prepare the httpd start lock"
+        return 1
+    fi
+    if ! flock --exclusive "${httpd_lock_fd}"; then
+        echo "ERROR: Could not acquire the httpd start lock"
+        exec {httpd_lock_fd}>&-
+        return 1
+    fi
+
+    start_httpd_unlocked "$@"
+    RC=$?
+    if ! flock --unlock "${httpd_lock_fd}"; then
+        echo "ERROR: Could not release the httpd start lock"
+        RC=1
+    fi
+    if ! exec {httpd_lock_fd}>&-; then
+        echo "ERROR: Could not close the httpd start lock"
+        RC=1
+    fi
+    return ${RC}
+}
+
+function start_httpd_unlocked() {
+    local httpd_timeout="${1:-60}"
     local RC=0 httpd_cmd httpd_port actual_port
 
     httpd_port=$(jq_query ${SERVICES_CFG} '.httpd.port')
@@ -236,26 +324,21 @@ function start_httpd() {
         if [ ${RC} != 0 ]; then
             echo "ERROR: Could not start httpd"
         else
-            echo "Successfully started httpd on port ${httpd_port}"
+            echo "Waiting for httpd to be available (${httpd_timeout} seconds maximum)..."
+            if ! wait_for_httpd "${httpd_port}" "${httpd_timeout}"; then
+                echo "ERROR: httpd failed to launch properly"
+                RC=1
+            else
+                echo "Successfully started httpd on port ${httpd_port}"
+            fi
         fi
-    fi
-    return ${RC}
-}
-
-function stop_httpd() {
-    local RC=0 httpd_port
-
-    httpd_port=$(jq_query ${SERVICES_CFG} '.httpd.port')
-
-    echo -n "Checking for httpd"
-    if podman_running crucible-httpd; then
-        close_firewall_port ${httpd_port} tcp
-        ${podman_stop} crucible-httpd > /dev/null
-        RC=$?
-        if [ ${RC} != 0 ]; then
-            echo "ERROR: Could not stop httpd"
+    else
+        echo "Waiting for already-running httpd to be available (${httpd_timeout} seconds maximum)..."
+        if ! wait_for_httpd "${httpd_port}" "${httpd_timeout}"; then
+            echo "ERROR: Running httpd failed to become healthy"
+            RC=1
         else
-            echo "Successfully stopped httpd"
+            echo "httpd is ready on port ${httpd_port}"
         fi
     fi
     return ${RC}
