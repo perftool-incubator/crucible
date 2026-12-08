@@ -350,10 +350,78 @@ function get_image_sourcing_config_key() {
     fi
 }
 
+function image_sourcing_health_check() {
+    local arch_protocol="${1}"
+    local arch_address="${2}"
+    local arch_port="${3}"
+    local image_sourcing_check_timeout="${4:-5}"
+    local image_sourcing_status_cmd
+    local pod_name status_check
+
+    image_sourcing_status_cmd="curl --silent --show-error --stderr - --max-time ${image_sourcing_check_timeout} -X GET ${arch_protocol}://${arch_address}:${arch_port}/api/v1/health"
+    pod_name=crucible-image-sourcing-status-check-${SESSION_ID}-$(uuidgen)
+    status_check=$(${podman_run} --name ${pod_name} "${container_common_args[@]}" "${container_non_service_args[@]}" ${CRUCIBLE_CONTROLLER_IMAGE} /bin/bash -c "${image_sourcing_status_cmd} | jq -r '.status' 2>/dev/null")
+    if [ "${status_check}" == "healthy" ]; then
+        return 0
+    fi
+    return 1
+}
+
+function wait_for_image_sourcing() {
+    local arch_protocol="${1}"
+    local arch_address="${2}"
+    local arch_port="${3}"
+    local image_sourcing_timeout="${4:-60}"
+    local image_sourcing_start=${SECONDS}
+    local image_sourcing_deadline=$((image_sourcing_start + image_sourcing_timeout))
+    local image_sourcing_check_timeout
+
+    while [ ${SECONDS} -lt ${image_sourcing_deadline} ]; do
+        image_sourcing_check_timeout=$((image_sourcing_deadline - SECONDS))
+        if [ ${image_sourcing_check_timeout} -gt 5 ]; then
+            image_sourcing_check_timeout=5
+        fi
+        if image_sourcing_health_check "${arch_protocol}" "${arch_address}" "${arch_port}" "${image_sourcing_check_timeout}"; then
+            echo "Image-sourcing service is online after $((SECONDS - image_sourcing_start)) seconds"
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 function start_image_sourcing() {
+    local image_sourcing_lock_file image_sourcing_lock_fd
+    local RC=0
+
+    image_sourcing_lock_file="${var_crucible}/image-sourcing.start.lock"
+    if ! mkdir -p "${var_crucible}" || ! exec {image_sourcing_lock_fd}>"${image_sourcing_lock_file}"; then
+        echo "ERROR: Could not prepare the image-sourcing start lock"
+        return 1
+    fi
+    if ! flock --exclusive "${image_sourcing_lock_fd}"; then
+        echo "ERROR: Could not acquire the image-sourcing start lock"
+        exec {image_sourcing_lock_fd}>&-
+        return 1
+    fi
+
+    start_image_sourcing_unlocked "$@"
+    RC=$?
+    if ! flock --unlock "${image_sourcing_lock_fd}"; then
+        echo "ERROR: Could not release the image-sourcing start lock"
+        RC=1
+    fi
+    if ! exec {image_sourcing_lock_fd}>&-; then
+        echo "ERROR: Could not close the image-sourcing start lock"
+        RC=1
+    fi
+    return ${RC}
+}
+
+function start_image_sourcing_unlocked() {
     local image_sourcing_start_cmd image_sourcing_status_cmd
-    local image_sourcing_available image_sourcing_timeout
-    local count RC
+    local image_sourcing_timeout="${1:-60}"
+    local RC
     local arch config_key arch_start arch_address arch_port arch_protocol
     local container_name native_arch
 
@@ -397,34 +465,25 @@ function start_image_sourcing() {
                 arch_port=${actual_port}
             fi
 
-            image_sourcing_status_cmd="curl --silent --show-error --stderr - -X GET ${arch_protocol}://${arch_address}:${arch_port}/api/v1/health"
             ${podman_run} --name ${container_name} --env "SIS_PORT=${arch_port}" "${container_common_args[@]}" "${container_image_sourcing_args[@]}" "${container_build_args[@]}" "${container_service_args[@]}" ${CRUCIBLE_CONTROLLER_IMAGE} ${image_sourcing_start_cmd} > /dev/null
             RC=$?
             if [ ${RC} != 0 ]; then
                 echo "ERROR: Could not start ${arch} image-sourcing service"
                 return ${RC}
             else
-                image_sourcing_available=0
-                count=1
-                image_sourcing_timeout=60
                 echo "Waiting for ${arch} image-sourcing service to be available (${image_sourcing_timeout} seconds maximum)..."
-                while [ ${image_sourcing_available} != 1 -a ${count} -lt ${image_sourcing_timeout} ]; do
-                    pod_name=${container_name}-status-check-${SESSION_ID}-$(uuidgen)
-                    status_check=$(${podman_run} --name ${pod_name} "${container_common_args[@]}" "${container_non_service_args[@]}" ${CRUCIBLE_CONTROLLER_IMAGE} /bin/bash -c "${image_sourcing_status_cmd} | jq -r '. \"status\"'")
-                    if [ "${status_check}" == "healthy" ]; then
-                        echo "${arch} image-sourcing service is online after ${count} seconds"
-                        image_sourcing_available=1
-                    else
-                        sleep 1
-                    fi
-                    (( count += 1 ))
-                done
-                if [ ${image_sourcing_available} -eq 0 ]; then
+                if wait_for_image_sourcing "${arch_protocol}" "${arch_address}" "${arch_port}" "${image_sourcing_timeout}"; then
+                    echo "Successfully started ${arch} image-sourcing service on port ${arch_port}"
+                else
                     echo "ERROR: ${arch} image-sourcing service failed to launch properly"
                     return 1
-                else
-                    echo "Successfully started ${arch} image-sourcing service on port ${arch_port}"
                 fi
+            fi
+        else
+            echo "Waiting for already-running ${arch} image-sourcing service to be available (${image_sourcing_timeout} seconds maximum)..."
+            if ! wait_for_image_sourcing "${arch_protocol}" "${arch_address}" "${arch_port}" "${image_sourcing_timeout}"; then
+                echo "ERROR: Running ${arch} image-sourcing service failed to become healthy"
+                return 1
             fi
         fi
     done

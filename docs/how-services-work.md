@@ -94,6 +94,12 @@ benchmark and tool engines. It runs per-architecture instances
 native architecture runs locally; non-native architectures
 require remote builder hosts.
 
+`crucible start image-sourcing` serializes concurrent callers with a
+start lock and holds that lock until each local service reports
+`"healthy"`. If an already-running container does not become healthy
+within the startup timeout, the command returns nonzero instead of
+treating Podman's running state as readiness.
+
 ### SSH agent
 
 Crucible runs its managed OpenSSH agent as the host-Podman-managed
@@ -653,8 +659,9 @@ are started later when results are ready for indexing.
 
 Some services require readiness verification after starting:
 
-- **Image-sourcing**: Polls `GET /api/v1/health` every second
-  for up to 60 seconds, waiting for `"status": "healthy"`
+- **Image-sourcing**: Retries `GET /api/v1/health` for up to 60 seconds,
+  for both newly started and already-running containers, and succeeds
+  only when the response reports `"status": "healthy"`
 - **OpenSearch**: Retries `GET /_cluster/health` for up to 60 seconds,
   for both newly started and already-running containers, and succeeds
   only when cluster status is "yellow" or "green"
