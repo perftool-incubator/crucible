@@ -48,6 +48,12 @@ An optional valkey monitor container can be enabled for
 debugging. It runs the roadblock `redis-monitor.py` utility
 to observe valkey traffic in real time.
 
+`crucible start valkey` serializes concurrent callers with a
+start lock, protects password generation and monitor startup under that
+lock, and waits for an authenticated `PING` to succeed before returning
+success. If an already-running container cannot authenticate or respond,
+the command returns nonzero.
+
 ### OpenSearch
 
 OpenSearch stores and indexes benchmark results, enabling
@@ -659,6 +665,8 @@ are started later when results are ready for indexing.
 
 Some services require readiness verification after starting:
 
+- **Valkey**: Sends an authenticated RESP `PING` and requires a `+PONG`
+  response for both newly started and already-running containers
 - **Image-sourcing**: Retries `GET /api/v1/health` for up to 60 seconds,
   for both newly started and already-running containers, and succeeds
   only when the response reports `"status": "healthy"`

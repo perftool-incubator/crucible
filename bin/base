@@ -261,7 +261,95 @@ function stop_httpd() {
     return ${RC}
 }
 
+function valkey_health_check() {
+    local valkey_check_timeout="${1:-5}"
+    local valkey_password_file="${CRUCIBLE_HOME}/config/valkey_pass"
+    local valkey_check_command
+    local pod_name
+
+    if [ ! -f "${valkey_password_file}" ] || [ -L "${valkey_password_file}" ]; then
+        return 1
+    fi
+
+    valkey_check_command='import os
+import socket
+
+with open("/valkey-pass", "r", encoding="utf-8") as password_file:
+    password = password_file.read().strip()
+
+with socket.create_connection(("localhost", 6379), timeout=float(os.environ["VALKEY_CHECK_TIMEOUT"])) as connection:
+    connection.settimeout(float(os.environ["VALKEY_CHECK_TIMEOUT"]))
+    connection.sendall(f"AUTH {password}\r\nPING\r\n".encode())
+    response = b""
+    while response.count(b"\r\n") < 2 and not response.startswith(b"-"):
+        chunk = connection.recv(256)
+        if not chunk:
+            break
+        response += chunk
+
+raise SystemExit(0 if response.startswith(b"+OK") and b"+PONG" in response else 1)
+'
+    pod_name=crucible-valkey-status-check-${SESSION_ID}-$(uuidgen)
+    if ! ${podman_run} --name ${pod_name} \
+        --env VALKEY_CHECK_TIMEOUT="${valkey_check_timeout}" \
+        --mount=type=bind,source=${valkey_password_file},destination=/valkey-pass,readonly \
+        "${container_common_args[@]}" "${container_non_service_args[@]}" \
+        ${CRUCIBLE_CONTROLLER_IMAGE} python3 -c "${valkey_check_command}"; then
+        return 1
+    fi
+    return 0
+}
+
+function wait_for_valkey() {
+    local valkey_timeout="${1:-60}"
+    local valkey_start=${SECONDS}
+    local valkey_deadline=$((valkey_start + valkey_timeout))
+    local valkey_check_timeout
+
+    while [ ${SECONDS} -lt ${valkey_deadline} ]; do
+        valkey_check_timeout=$((valkey_deadline - SECONDS))
+        if [ ${valkey_check_timeout} -gt 5 ]; then
+            valkey_check_timeout=5
+        fi
+        if valkey_health_check "${valkey_check_timeout}"; then
+            echo "Valkey is online after $((SECONDS - valkey_start)) seconds"
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 function start_valkey() {
+    local valkey_lock_file valkey_lock_fd
+    local RC=0
+
+    valkey_lock_file="${var_crucible}/valkey.start.lock"
+    if ! mkdir -p "${var_crucible}" || ! exec {valkey_lock_fd}>"${valkey_lock_file}"; then
+        echo "ERROR: Could not prepare the Valkey start lock"
+        return 1
+    fi
+    if ! flock --exclusive "${valkey_lock_fd}"; then
+        echo "ERROR: Could not acquire the Valkey start lock"
+        exec {valkey_lock_fd}>&-
+        return 1
+    fi
+
+    start_valkey_unlocked "$@"
+    RC=$?
+    if ! flock --unlock "${valkey_lock_fd}"; then
+        echo "ERROR: Could not release the Valkey start lock"
+        RC=1
+    fi
+    if ! exec {valkey_lock_fd}>&-; then
+        echo "ERROR: Could not close the Valkey start lock"
+        RC=1
+    fi
+    return ${RC}
+}
+
+function start_valkey_unlocked() {
+    local valkey_timeout="${1:-60}"
     local RC=0 valkey_cmd valkey_monitor_cmd valkey_monitor_enabled
 
     valkey_monitor_enabled=$(jq_query ${SERVICES_CFG} '.valkey.monitor.enabled')
@@ -277,7 +365,18 @@ function start_valkey() {
             echo "ERROR: Could not start valkey"
             return ${RC}
         else
+            echo "Waiting for Valkey to be available (${valkey_timeout} seconds maximum)..."
+            if ! wait_for_valkey "${valkey_timeout}"; then
+                echo "ERROR: Valkey failed to launch properly"
+                return 1
+            fi
             echo "Successfully started valkey"
+        fi
+    else
+        echo "Waiting for already-running Valkey to be available (${valkey_timeout} seconds maximum)..."
+        if ! wait_for_valkey "${valkey_timeout}"; then
+            echo "ERROR: Running Valkey failed to become healthy; restart it with 'crucible stop valkey && crucible start valkey'"
+            return 1
         fi
     fi
 
