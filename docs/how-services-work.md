@@ -61,6 +61,12 @@ OpenSearch runs with dynamically calculated JVM heap size
 cluster health to reach at least "yellow" status before
 accepting connections.
 
+`crucible start opensearch` serializes concurrent callers with a
+start lock and holds that lock until the local cluster reports
+"yellow" or "green". If an already-running container does not become
+healthy within the startup timeout, the command returns nonzero instead
+of treating Podman's running state as readiness.
+
 ### CDM server
 
 The CDM (Common Data Model) server provides a query API and
@@ -649,9 +655,9 @@ Some services require readiness verification after starting:
 
 - **Image-sourcing**: Polls `GET /api/v1/health` every second
   for up to 60 seconds, waiting for `"status": "healthy"`
-- **OpenSearch**: Two-stage check — first waits for the HTTP
-  endpoint to respond, then waits for cluster health to reach
-  "yellow" or "green" status
+- **OpenSearch**: Retries `GET /_cluster/health` for up to 60 seconds,
+  for both newly started and already-running containers, and succeeds
+  only when cluster status is "yellow" or "green"
 - **CDM server**: Polls `GET /health` for up to 120 seconds after
   startup. If an already-running container fails the health probe,
   `start cdm-server` stops and restarts it before returning success.

@@ -464,13 +464,62 @@ function stop_image_sourcing() {
     return ${RC}
 }
 
+function opensearch_health_check() {
+    local pod_name status_check
+    local opensearch_check_timeout="${1:-5}"
+    local opensearch_status_cmd="curl --silent --show-error --stderr - --max-time ${opensearch_check_timeout} -X GET localhost:9200/_cluster/health"
+
+    pod_name=crucible-opensearch-status-check-${SESSION_ID}-$(uuidgen)
+    status_check=$(${podman_run} --name ${pod_name} "${container_common_args[@]}" "${container_non_service_args[@]}" ${CRUCIBLE_CONTROLLER_IMAGE} /bin/bash -c "${opensearch_status_cmd} | jq -r '.status' 2>/dev/null")
+    case "${status_check}" in
+        yellow|green)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+function wait_for_opensearch() {
+    local opensearch_timeout="${1:-60}"
+    local opensearch_start=${SECONDS}
+    local opensearch_deadline=$((opensearch_start + opensearch_timeout))
+    local opensearch_check_timeout
+
+    while [ ${SECONDS} -lt ${opensearch_deadline} ]; do
+        opensearch_check_timeout=$((opensearch_deadline - SECONDS))
+        if [ ${opensearch_check_timeout} -gt 5 ]; then
+            opensearch_check_timeout=5
+        fi
+        if opensearch_health_check "${opensearch_check_timeout}"; then
+            echo "OpenSearch is online after $((SECONDS - opensearch_start)) seconds"
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 function start_opensearch_without_cdm() {
-    local opensearch_available count status_check opensearch_timeout pod_name
-    local opensearch_start_cmd opensearch_status_cmd common_container_args
-    local RC=0 stage
+    local opensearch_timeout="${1:-60}"
+    local opensearch_start_cmd common_container_args
+    local opensearch_lock_file opensearch_lock_fd
+    local RC=0
+
     opensearch_start_cmd="${CRUCIBLE_HOME}/bin/services/start-opensearch.sh ${opensearch_dir} ${var_crucible}"
-    # localhost:9200 hardcoded here because this should only ever be used for local opensearch
-    opensearch_status_cmd="curl --silent --show-error --stderr - -X GET localhost:9200/_cluster/health"
+    opensearch_lock_file="${var_crucible}/opensearch.start.lock"
+
+    if ! mkdir -p "${var_crucible}" || ! exec {opensearch_lock_fd}>"${opensearch_lock_file}"; then
+        echo "ERROR: Could not prepare the OpenSearch start lock"
+        return 1
+    fi
+    if ! flock --exclusive "${opensearch_lock_fd}"; then
+        echo "ERROR: Could not acquire the OpenSearch start lock"
+        exec {opensearch_lock_fd}>&-
+        return 1
+    fi
+
     echo -n "Checking for OpenSearch"
     if ! podman_running crucible-opensearch; then
         open_firewall_port 9200 tcp
@@ -482,43 +531,32 @@ function start_opensearch_without_cdm() {
         if [ ${RC} != 0 ]; then
             echo "ERROR: Could not start OpenSearch"
         else
-            opensearch_available=0
-            count=1
-            opensearch_timeout=60
             echo "Waiting for OpenSearch to be available (${opensearch_timeout} seconds maximum)..."
-            stage=1
-            while [ ${opensearch_available} != 1 -a ${count} -lt ${opensearch_timeout} ]; do
-                case "${stage}" in
-                    1)
-                        pod_name=crucible-opensearch-status-check-${SESSION_ID}-$(uuidgen)
-                        status_check=$(${podman_run} --name ${pod_name} "${container_common_args[@]}" "${container_non_service_args[@]}" ${CRUCIBLE_CONTROLLER_IMAGE} ${opensearch_status_cmd})
-                        if echo "${status_check}" | grep -q "Connection refused"; then
-                            sleep 1
-                        else
-                            stage=2
-                        fi
-                        ;;
-                    2)
-                        pod_name=crucible-opensearch-status-check-json-query-${SESSION_ID}-$(uuidgen)
-                        status_check=$(${podman_run} --name ${pod_name} "${container_common_args[@]}" "${container_non_service_args[@]}" ${CRUCIBLE_CONTROLLER_IMAGE} /bin/bash -c "${opensearch_status_cmd} | jq -r '. \"status\"'")
-                        if [ "${status_check}" == "yellow" -o "${status_check}" == "green" ]; then
-                            echo "OpenSearch is online after ${count} seconds"
-                            opensearch_available=1
-                        else
-                            sleep 1
-                        fi
-                        ;;
-                esac
-                (( count += 1 ))
-            done
-            if [ ${opensearch_available} -eq 0 ]; then
-                echo "ERROR: OpenSearch failed to launch properly"
-                RC=1
-            else
+            if wait_for_opensearch "${opensearch_timeout}"; then
                 echo "Successfully started OpenSearch"
                 RC=0
+            else
+                echo "ERROR: OpenSearch failed to launch properly"
+                RC=1
             fi
         fi
+    else
+        echo "Waiting for already-running OpenSearch to be available (${opensearch_timeout} seconds maximum)..."
+        if wait_for_opensearch "${opensearch_timeout}"; then
+            echo "OpenSearch is ready"
+        else
+            echo "ERROR: Running OpenSearch failed to become healthy; inspect its logs and restart it with 'crucible stop opensearch && crucible start opensearch'"
+            RC=1
+        fi
+    fi
+
+    if ! flock --unlock "${opensearch_lock_fd}"; then
+        echo "ERROR: Could not release the OpenSearch start lock"
+        RC=1
+    fi
+    if ! exec {opensearch_lock_fd}>&-; then
+        echo "ERROR: Could not close the OpenSearch start lock"
+        RC=1
     fi
     return ${RC}
 }
