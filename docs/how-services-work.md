@@ -84,6 +84,10 @@ automatically starts when OpenSearch starts and stops when
 OpenSearch stops. It connects to all configured query-from
 OpenSearch instances.
 
+CDM server start and stop operations share a lifecycle lock, so
+concurrent callers cannot race container creation, port selection, or
+the unhealthy-container restart path.
+
 ### httpd
 
 The Apache HTTP server provides a web UI for browsing

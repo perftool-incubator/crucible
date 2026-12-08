@@ -804,6 +804,34 @@ function wait_for_cdm_server() {
 }
 
 function start_cdm_server() {
+    local cdm_server_lock_file cdm_server_lock_fd
+    local RC=0
+
+    cdm_server_lock_file="${var_crucible}/cdm-server.lifecycle.lock"
+    if ! mkdir -p "${var_crucible}" || ! exec {cdm_server_lock_fd}>"${cdm_server_lock_file}"; then
+        echo "ERROR: Could not prepare the CDM server lifecycle lock"
+        return 1
+    fi
+    if ! flock --exclusive "${cdm_server_lock_fd}"; then
+        echo "ERROR: Could not acquire the CDM server lifecycle lock"
+        exec {cdm_server_lock_fd}>&-
+        return 1
+    fi
+
+    start_cdm_server_unlocked "$@"
+    RC=$?
+    if ! flock --unlock "${cdm_server_lock_fd}"; then
+        echo "ERROR: Could not release the CDM server lifecycle lock"
+        RC=1
+    fi
+    if ! exec {cdm_server_lock_fd}>&-; then
+        echo "ERROR: Could not close the CDM server lifecycle lock"
+        RC=1
+    fi
+    return ${RC}
+}
+
+function start_cdm_server_unlocked() {
     local RC=0 cdm_server_cmd cdm_query_opt cdm_server_port actual_port
 
     cdm_server_port=$(jq_query ${SERVICES_CFG} '."cdm-server".port')
@@ -847,13 +875,13 @@ function start_cdm_server() {
         # process hangs, so verify health and restart when necessary.
         if ! cdm_server_health_check "${cdm_server_port}"; then
             echo "...appears to be running but unhealthy; restarting"
-            stop_cdm_server
+            stop_cdm_server_unlocked
             RC=$?
             if [ ${RC} != 0 ]; then
                 echo "ERROR: Could not stop unhealthy CDM server"
                 return ${RC}
             fi
-            start_cdm_server
+            start_cdm_server_unlocked
             return $?
         fi
         echo "...appears to be running"
@@ -862,6 +890,34 @@ function start_cdm_server() {
 }
 
 function stop_cdm_server() {
+    local cdm_server_lock_file cdm_server_lock_fd
+    local RC=0
+
+    cdm_server_lock_file="${var_crucible}/cdm-server.lifecycle.lock"
+    if ! mkdir -p "${var_crucible}" || ! exec {cdm_server_lock_fd}>"${cdm_server_lock_file}"; then
+        echo "ERROR: Could not prepare the CDM server lifecycle lock"
+        return 1
+    fi
+    if ! flock --exclusive "${cdm_server_lock_fd}"; then
+        echo "ERROR: Could not acquire the CDM server lifecycle lock"
+        exec {cdm_server_lock_fd}>&-
+        return 1
+    fi
+
+    stop_cdm_server_unlocked "$@"
+    RC=$?
+    if ! flock --unlock "${cdm_server_lock_fd}"; then
+        echo "ERROR: Could not release the CDM server lifecycle lock"
+        RC=1
+    fi
+    if ! exec {cdm_server_lock_fd}>&-; then
+        echo "ERROR: Could not close the CDM server lifecycle lock"
+        RC=1
+    fi
+    return ${RC}
+}
+
+function stop_cdm_server_unlocked() {
     local RC=0 cdm_server_port
 
     cdm_server_port=$(jq_query ${SERVICES_CFG} '."cdm-server".port')
