@@ -48,6 +48,12 @@ An optional valkey monitor container can be enabled for
 debugging. It runs the roadblock `redis-monitor.py` utility
 to observe valkey traffic in real time.
 
+`crucible start valkey` serializes concurrent callers with a
+start lock, protects password generation and monitor startup under that
+lock, and waits for an authenticated `PING` to succeed before returning
+success. If an already-running container cannot authenticate or respond,
+the command returns nonzero.
+
 ### OpenSearch
 
 OpenSearch stores and indexes benchmark results, enabling
@@ -61,6 +67,12 @@ OpenSearch runs with dynamically calculated JVM heap size
 cluster health to reach at least "yellow" status before
 accepting connections.
 
+`crucible start opensearch` serializes concurrent callers with a
+start lock and holds that lock until the local cluster reports
+"yellow" or "green". If an already-running container does not become
+healthy within the startup timeout, the command returns nonzero instead
+of treating Podman's running state as readiness.
+
 ### CDM server
 
 The CDM (Common Data Model) server provides a query API and
@@ -72,6 +84,10 @@ automatically starts when OpenSearch starts and stops when
 OpenSearch stops. It connects to all configured query-from
 OpenSearch instances.
 
+CDM server start and stop operations share a lifecycle lock, so
+concurrent callers cannot race container creation, port selection, or
+the unhealthy-container restart path.
+
 ### httpd
 
 The Apache HTTP server provides a web UI for browsing
@@ -80,6 +96,11 @@ from the crucible result directory (`/var/lib/crucible`) and
 includes transparent decompression of `.xz` files for
 in-browser viewing.
 
+`crucible start httpd` serializes concurrent callers with a start lock
+and waits for an HTTP response before returning success. Any 2xx, 3xx,
+or 4xx response confirms that the server is accepting requests; a
+transport failure or 5xx response does not.
+
 ### Image-sourcing
 
 The source-images-service builds container images for
@@ -87,6 +108,12 @@ benchmark and tool engines. It runs per-architecture instances
 — one for each CPU architecture that endpoints require. The
 native architecture runs locally; non-native architectures
 require remote builder hosts.
+
+`crucible start image-sourcing` serializes concurrent callers with a
+start lock and holds that lock until each local service reports
+`"healthy"`. If an already-running container does not become healthy
+within the startup timeout, the command returns nonzero instead of
+treating Podman's running state as readiness.
 
 ### SSH agent
 
@@ -647,14 +674,20 @@ are started later when results are ready for indexing.
 
 Some services require readiness verification after starting:
 
-- **Image-sourcing**: Polls `GET /api/v1/health` every second
-  for up to 60 seconds, waiting for `"status": "healthy"`
-- **OpenSearch**: Two-stage check — first waits for the HTTP
-  endpoint to respond, then waits for cluster health to reach
-  "yellow" or "green" status
+- **Valkey**: Sends an authenticated RESP `PING` and requires a `+PONG`
+  response for both newly started and already-running containers
+- **Image-sourcing**: Retries `GET /api/v1/health` for up to 60 seconds,
+  for both newly started and already-running containers, and succeeds
+  only when the response reports `"status": "healthy"`
+- **OpenSearch**: Retries `GET /_cluster/health` for up to 60 seconds,
+  for both newly started and already-running containers, and succeeds
+  only when cluster status is "yellow" or "green"
 - **CDM server**: Polls `GET /health` for up to 120 seconds after
   startup. If an already-running container fails the health probe,
   `start cdm-server` stops and restarts it before returning success.
+- **httpd**: Retries an HTTP request for up to 60 seconds, for both
+  newly started and already-running containers, and accepts any 2xx,
+  3xx, or 4xx response as readiness
 - **MCP server**: Authenticated `GET /health` must respond within
   30 seconds. This confirms the MCP HTTP process is serving requests;
   it does not check CDM readiness, endpoint connectivity, or engine-image
