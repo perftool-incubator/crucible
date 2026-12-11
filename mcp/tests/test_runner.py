@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -324,6 +325,52 @@ class TestRunManager(unittest.TestCase):
         self.assertEqual(changed[0].state, JobState.COMPLETED)
         self.assertEqual(changed[0].exit_code, 0)
         self.assertEqual(self.store.get(job.mcp_job_id).state, JobState.COMPLETED)
+
+    def test_reconcile_honors_stop_callback_during_supervisor_inspection(self):
+        job, _ = self.store.create_or_get("key-reconcile-stop", {"run": True})
+        self.store.transition(
+            job.mcp_job_id,
+            JobState.STARTING,
+            supervisor_container_name=f"crucible-mcp-job-{job.mcp_job_id}",
+        )
+
+        with (
+            patch.object(self.manager, "_inspect_supervisor_container", return_value={"state": "running"}),
+            patch.object(self.manager, "_reattach_supervisor") as reattach,
+        ):
+            changed = self.manager.reconcile(should_stop=Mock(side_effect=[False, True]))
+
+        self.assertEqual([], changed)
+        reattach.assert_not_called()
+
+    def test_reconcile_interrupts_supervisor_inspection_retry_after_stop(self):
+        job, _ = self.store.create_or_get("key-reconcile-inspect-stop", {"run": True})
+        self.store.transition(
+            job.mcp_job_id,
+            JobState.STARTING,
+            supervisor_container_name=f"crucible-mcp-job-{job.mcp_job_id}",
+        )
+        stop = threading.Event()
+
+        def interrupted_inspection(*_args, **_kwargs):
+            stop.set()
+            raise subprocess.TimeoutExpired("podman inspect", 5)
+
+        with (
+            patch(
+                "crucible_mcp.runner.subprocess.run",
+                side_effect=interrupted_inspection,
+            ) as inspect,
+            patch("crucible_mcp.runner.time.sleep") as retry_sleep,
+            patch.object(self.manager, "_reattach_supervisor") as reattach,
+        ):
+            changed = self.manager.reconcile(should_stop=stop.is_set)
+
+        self.assertEqual([], changed)
+        self.assertEqual(inspect.call_count, 1)
+        retry_sleep.assert_not_called()
+        reattach.assert_not_called()
+        self.assertEqual(self.store.get(job.mcp_job_id).state, JobState.STARTING)
 
     def test_reconcile_retries_transient_supervisor_inspection_failure(self):
         job, _ = self.store.create_or_get("key-supervisor-inspect-retry", {"run": True})

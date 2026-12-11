@@ -1,10 +1,13 @@
 import json
 import hashlib
 import os
+import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import time
 import tempfile
 import threading
 import unittest
@@ -20,6 +23,7 @@ from crucible_mcp.operations import (
     MAX_MCP_RESPONSE_BYTES,
 )
 from crucible_mcp.jobs import (
+    JobStore,
     MAX_INDEXED_QUERY_RUN_ID_BYTES,
     JobConflictError,
     JobNotFoundError,
@@ -29,9 +33,12 @@ from crucible_mcp.host import DEFAULT_HOST_BRIDGE_SOCKET, host_bridge_command
 from crucible_mcp.models import IndexedQueryStatus, Job, JobState, ResultStatus
 from crucible_mcp.policy import InputPolicy, rotate_token
 from crucible_mcp.server import (
+    GracefulThreadingHTTPServer,
     IPv6ThreadingHTTPServer,
     MAX_JSONRPC_ID_BYTES,
     MCPHandler,
+    TLSHTTPServer,
+    TLSIPv6ThreadingHTTPServer,
     _host_key_file_path,
     _ensure_indexing_services,
 )
@@ -2005,6 +2012,391 @@ class TestOriginValidation(unittest.TestCase):
         self.assertEqual(headers["Access-Control-Allow-Origin"], "https://ui.example:443")
         self.assertEqual(headers["Access-Control-Allow-Methods"], "POST")
         self.assertIn("Authorization", headers["Access-Control-Allow-Headers"])
+
+
+class TestGracefulShutdown(unittest.TestCase):
+    def make_listener(self, root: Path) -> GracefulThreadingHTTPServer:
+        server = GracefulThreadingHTTPServer(("127.0.0.1", 0), MCPHandler)
+        server.token_path = root / "token"
+        server.jobs = JobStore(root / "jobs.db")
+        crucible_home = Path(os.environ.get("CRUCIBLE_HOME", Path.cwd()))
+        server.operations = CrucibleOperations(
+            crucible_home,
+            InputPolicy([root / "inputs"]),
+            run_root=root / "runs",
+        )
+        server.ssh_identity_profiles = SSHIdentityProfiles(root / "ssh-profiles.json")
+        server.ssh_profile_import_root = root / "ssh-key-import"
+        server.ssh_profile_import_root.mkdir()
+        server.max_request_bytes = 1024 * 1024
+        return server
+
+    def test_listener_classes_never_join_request_workers(self):
+        listener_classes = (
+            GracefulThreadingHTTPServer,
+            IPv6ThreadingHTTPServer,
+            TLSHTTPServer,
+            TLSIPv6ThreadingHTTPServer,
+        )
+        for listener_class in listener_classes:
+            with self.subTest(listener_class=listener_class.__name__):
+                self.assertTrue(listener_class.daemon_threads)
+                self.assertFalse(listener_class.block_on_close)
+
+    def test_in_flight_worker_does_not_delay_listener_close(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            server = self.make_listener(root)
+            serve_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            serve_thread.start()
+            baseline_thread_names = {
+                thread.name for thread in threading.enumerate() if thread.is_alive()
+            }
+            client = None
+            completed = threading.Event()
+
+            def close_listener():
+                server.shutdown()
+                server.server_close()
+                completed.set()
+
+            try:
+                client = socket.create_connection(
+                    ("127.0.0.1", server.server_port), timeout=5
+                )
+                client.sendall(b"GET /health HTTP/1.")
+                self._wait_for_new_thread(baseline_thread_names)
+
+                closer = threading.Thread(target=close_listener, daemon=True)
+                closer.start()
+                self.assertTrue(
+                    completed.wait(timeout=2),
+                    "server_close blocked on an in-flight request worker",
+                )
+            finally:
+                if client is not None:
+                    client.close()
+                server.jobs.close()
+                serve_thread.join(timeout=5)
+
+    def test_sigterm_stops_namespace_pid1_listener_quickly(self):
+        if os.name != "posix":
+            self.skipTest("PID namespaces require Linux")
+        if shutil.which("unshare") is None:
+            self.skipTest("unshare is unavailable")
+        probe = subprocess.run(
+            [
+                "unshare", "--user", "--map-root-user", "--pid", "--fork",
+                "--mount-proc", "true",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode != 0:
+            self.skipTest("unprivileged user namespaces are unavailable")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs = root / "inputs"
+            runs = root / "runs"
+            import_root = root / "ssh-import"
+            for directory_path in (inputs, runs, import_root):
+                directory_path.mkdir()
+            token_path = root / "token"
+            token = rotate_token(token_path)
+            stderr_path = root / "listener.stderr"
+            mcp_root = Path(__file__).resolve().parents[1]
+            free_port_socket = socket.socket()
+            free_port_socket.bind(("127.0.0.1", 0))
+            port = free_port_socket.getsockname()[1]
+            free_port_socket.close()
+
+            environment = os.environ.copy()
+            environment["PYTHONPATH"] = str(mcp_root) + os.pathsep + environment.get(
+                "PYTHONPATH", ""
+            )
+            command = [
+                "unshare", "--user", "--map-root-user", "--pid", "--fork",
+                "--mount-proc",
+                sys.executable, "-m", "crucible_mcp.server",
+                "--bind", "127.0.0.1",
+                "--port", str(port),
+                "--token-file", str(token_path),
+                "--database", str(root / "jobs.db"),
+                "--crucible-home", str(root),
+                "--controller-image", "crucible-mcp-sigterm-test",
+                "--input-root", str(inputs),
+                "--run-root", str(runs),
+                "--audit-log", str(root / "audit.jsonl"),
+                "--ssh-profile-catalog", str(root / "profiles.json"),
+                "--ssh-profile-import-root", str(import_root),
+                "--ssh-agent-socket", str(root / "agent.sock"),
+                "--host-bridge-socket", str(root / "host-bridge.sock"),
+            ]
+
+            stderr_file = open(stderr_path, "wb")
+            process = subprocess.Popen(
+                command,
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_file,
+            )
+            listener_pid = None
+            try:
+                listener_pid = self._namespace_child_pid(process, stderr_path)
+                status = Path(f"/proc/{listener_pid}/status").read_text()
+                nspid_line = next(
+                    (
+                        line
+                        for line in status.splitlines()
+                        if line.startswith("NSpid:")
+                    ),
+                    "",
+                )
+                self.assertTrue(
+                    nspid_line, "kernel did not report the listener namespace PID"
+                )
+                self.assertEqual(
+                    nspid_line.split()[-1],
+                    "1",
+                    "listener is not PID 1 in its PID namespace",
+                )
+                self._wait_for_listener_health(process, port, token, stderr_path)
+
+                os.kill(listener_pid, signal.SIGTERM)
+                started = time.monotonic()
+                try:
+                    returncode = process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.fail(
+                        "SIGTERM did not stop the PID-1 listener within 5 seconds"
+                    )
+                elapsed = time.monotonic() - started
+                self.assertEqual(
+                    0, returncode, "graceful shutdown did not complete normally"
+                )
+                self.assertLess(
+                    elapsed,
+                    5.0,
+                    "SIGTERM stop exceeded the safe portion of Podman's 10-second timeout",
+                )
+            finally:
+                try:
+                    if process.poll() is None:
+                        process.kill()
+                except OSError:
+                    pass
+                if listener_pid is not None:
+                    try:
+                        os.kill(listener_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                stderr_file.close()
+
+    def test_sigterm_during_reconciliation_stops_namespace_pid1_listener_quickly(self):
+        if os.name != "posix":
+            self.skipTest("PID namespaces require Linux")
+        if shutil.which("unshare") is None:
+            self.skipTest("unshare is unavailable")
+        probe = subprocess.run(
+            [
+                "unshare", "--user", "--map-root-user", "--pid", "--fork",
+                "--mount-proc", "true",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode != 0:
+            self.skipTest("unprivileged user namespaces are unavailable")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs = root / "inputs"
+            runs = root / "runs"
+            import_root = root / "ssh-import"
+            for directory_path in (inputs, runs, import_root):
+                directory_path.mkdir()
+            token_path = root / "token"
+            token = rotate_token(token_path)
+            marker_path = root / "reconcile-started"
+            stderr_path = root / "listener.stderr"
+            mcp_root = Path(__file__).resolve().parents[1]
+            free_port_socket = socket.socket()
+            free_port_socket.bind(("127.0.0.1", 0))
+            port = free_port_socket.getsockname()[1]
+            free_port_socket.close()
+
+            environment = os.environ.copy()
+            environment["PYTHONPATH"] = str(mcp_root) + os.pathsep + environment.get(
+                "PYTHONPATH", ""
+            )
+            environment["CRUCIBLE_MCP_TEST_RECONCILE_READY"] = str(marker_path)
+            child_code = (
+                "import os, time\n"
+                "from pathlib import Path\n"
+                "from crucible_mcp import server\n"
+                "def reconciling(self, *, should_stop=lambda: False):\n"
+                "    Path(os.environ['CRUCIBLE_MCP_TEST_RECONCILE_READY']).write_text('')\n"
+                "    deadline = time.monotonic() + 10\n"
+                "    while not should_stop():\n"
+                "        if time.monotonic() > deadline:\n"
+                "            raise RuntimeError('reconciliation stop callback never observed')\n"
+                "        time.sleep(0.05)\n"
+                "    return []\n"
+                "server.RunManager.reconcile = reconciling\n"
+                "server.main()\n"
+            )
+            command = [
+                "unshare", "--user", "--map-root-user", "--pid", "--fork",
+                "--mount-proc", sys.executable, "-c", child_code,
+                "--bind", "127.0.0.1",
+                "--port", str(port),
+                "--token-file", str(token_path),
+                "--database", str(root / "jobs.db"),
+                "--crucible-home", str(root),
+                "--controller-image", "crucible-mcp-sigterm-test",
+                "--input-root", str(inputs),
+                "--run-root", str(runs),
+                "--audit-log", str(root / "audit.jsonl"),
+                "--ssh-profile-catalog", str(root / "profiles.json"),
+                "--ssh-profile-import-root", str(import_root),
+                "--ssh-agent-socket", str(root / "agent.sock"),
+                "--host-bridge-socket", str(root / "host-bridge.sock"),
+            ]
+
+            stderr_file = open(stderr_path, "wb")
+            process = subprocess.Popen(
+                command,
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_file,
+            )
+            listener_pid = None
+            try:
+                listener_pid = self._namespace_child_pid(process, stderr_path)
+                deadline = time.monotonic() + 5
+                while not marker_path.exists():
+                    if process.poll() is not None:
+                        self.fail(
+                            "listener exited before reconciliation: "
+                            + stderr_path.read_text(encoding="utf-8", errors="replace")
+                        )
+                    if time.monotonic() > deadline:
+                        self.fail("listener did not enter reconciliation")
+                    time.sleep(0.05)
+
+                os.kill(listener_pid, signal.SIGTERM)
+                started = time.monotonic()
+                try:
+                    returncode = process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.fail(
+                        "SIGTERM during reconciliation did not stop the PID-1 listener within 5 seconds"
+                    )
+                elapsed = time.monotonic() - started
+                self.assertEqual(
+                    0, returncode, "startup shutdown did not complete normally"
+                )
+                self.assertLess(
+                    elapsed,
+                    5.0,
+                    "startup SIGTERM exceeded the safe portion of Podman's stop timeout",
+                )
+            finally:
+                try:
+                    if process.poll() is None:
+                        process.kill()
+                except OSError:
+                    pass
+                if listener_pid is not None:
+                    try:
+                        os.kill(listener_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                stderr_file.close()
+
+    def _namespace_child_pid(
+        self, process: subprocess.Popen, stderr_path: Path
+    ) -> int:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                self.fail(
+                    "listener wrapper exited early: "
+                    + stderr_path.read_text(encoding="utf-8", errors="replace")
+                )
+            for status_path in Path("/proc").glob("[0-9]*/status"):
+                try:
+                    status_text = status_path.read_text()
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    continue
+                ppid = next(
+                    (
+                        line.split()[1]
+                        for line in status_text.splitlines()
+                        if line.startswith("PPid:")
+                    ),
+                    None,
+                )
+                if ppid == str(process.pid):
+                    return int(status_path.parts[-2])
+            time.sleep(0.02)
+        self.fail("listener wrapper did not expose its namespaced child")
+
+    def _wait_for_listener_health(
+        self,
+        process: subprocess.Popen,
+        port: int,
+        token: str,
+        stderr_path: Path,
+    ) -> None:
+        last_error = None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                self.fail(
+                    "listener exited before becoming healthy: "
+                    + stderr_path.read_text(encoding="utf-8", errors="replace")
+                )
+            connection = None
+            try:
+                connection = HTTPConnection("127.0.0.1", port, timeout=1)
+                connection.request(
+                    "GET", "/health", headers={"Authorization": f"Bearer {token}"}
+                )
+                response = connection.getresponse()
+                body = json.loads(response.read())
+                if response.status == 200 and body.get("status") == "ok":
+                    return
+                last_error = f"health returned HTTP {response.status}: {body}"
+            except (OSError, ValueError) as exc:
+                last_error = str(exc)
+            finally:
+                if connection is not None:
+                    connection.close()
+            time.sleep(0.05)
+        self.fail(f"listener did not become healthy: {last_error}")
+
+    def _wait_for_new_thread(self, baseline_thread_names: set[str]) -> None:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            alive_thread_names = {
+                thread.name
+                for thread in threading.enumerate()
+                if thread.is_alive() and thread.name not in baseline_thread_names
+            }
+            if alive_thread_names:
+                return
+            time.sleep(0.01)
+        self.fail("listener worker did not attach to the stalled request")
 
 
 if __name__ == "__main__":

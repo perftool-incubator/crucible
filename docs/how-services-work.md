@@ -218,6 +218,15 @@ known-host administration use the `crucible ssh` CLI and execute in the
 controller container as described in
 [how endpoints work](how-endpoints-work.md#ssh-identity-profiles-and-host-key-trust).
 
+The listener runs as PID 1 in its container and handles `SIGTERM` by stopping
+its accept loop, closing the job store and listener socket, and exiting
+normally well within Podman's default 10-second stop budget. In-flight request
+workers are best-effort daemon threads: they are never joined on shutdown, so
+one stalled client cannot delay a stop until Podman escalates to `SIGKILL`.
+The signal is handled before listener startup completes; startup reconciliation
+cooperates with that signal, and job-store closure is serialized with any worker
+still inside a SQLite operation.
+
 #### MCP TLS certificates
 
 For development or isolated testing, create a self-signed certificate with

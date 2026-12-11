@@ -125,6 +125,7 @@ class JobStore:
         self.database_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.lifecycle_lock_path = Path(f"{self.database_path}.lifecycle.lock")
         self._lock = threading.RLock()
+        self._closed = False
         self._connection = sqlite3.connect(
             self.database_path, timeout=10, check_same_thread=False
         )
@@ -148,7 +149,15 @@ class JobStore:
     def close(self) -> None:
         self._maintenance_stop.set()
         self._maintenance_thread.join()
-        self._connection.close()
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._connection.close()
+
+    def _assert_open(self) -> None:
+        if self._closed:
+            raise JobError("MCP job store is closed")
 
     def _pending_observation_maintenance_loop(self) -> None:
         while not self._maintenance_stop.wait(self._maintenance_interval):
@@ -380,6 +389,7 @@ class JobStore:
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         connection = self._connection
         with self._lock:
+            self._assert_open()
             connection.execute("BEGIN IMMEDIATE")
             try:
                 yield connection
@@ -444,6 +454,7 @@ class JobStore:
 
     def get(self, job_id: str) -> Job:
         with self._lock:
+            self._assert_open()
             row = self._connection.execute(
                 "SELECT * FROM jobs WHERE mcp_job_id = ?", (job_id,)
             ).fetchone()
@@ -455,6 +466,7 @@ class JobStore:
         """Return an existing job before validating a retry's external inputs."""
 
         with self._lock:
+            self._assert_open()
             row = self._connection.execute(
                 "SELECT * FROM jobs WHERE idempotency_key = ?", (idempotency_key,)
             ).fetchone()
@@ -752,6 +764,7 @@ class JobStore:
             query += " LIMIT ?"
             parameters += (limit,)
         with self._lock:
+            self._assert_open()
             rows = self._connection.execute(query, parameters).fetchall()
         return [self._row_to_job(row) for row in rows]
 

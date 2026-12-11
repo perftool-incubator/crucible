@@ -2,7 +2,9 @@ import json
 import sqlite3
 import tempfile
 import time
+import threading
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +13,7 @@ from crucible_mcp.jobs import (
     MAX_LIVE_PLAN_HANDLES,
     MAX_PENDING_INDEXED_QUERY_OBSERVATIONS,
     JobConflictError,
+    JobError,
     JobStore,
     PlanHandleCapacityError,
     PlanHandleExpiredError,
@@ -26,6 +29,49 @@ class TestJobStore(unittest.TestCase):
     def tearDown(self):
         self.store.close()
         self.directory.cleanup()
+
+    def test_close_waits_for_an_active_worker_and_is_idempotent(self):
+        entered = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+        original_transaction = self.store._transaction
+
+        @contextmanager
+        def blocking_transaction():
+            with original_transaction() as connection:
+                entered.set()
+                self.assertTrue(release.wait(timeout=5))
+                yield connection
+
+        worker = threading.Thread(
+            target=self.store.cleanup_pending_indexed_query_observations,
+            daemon=True,
+        )
+
+        def close_store():
+            self.store.close()
+            closed.set()
+
+        with patch.object(self.store, "_transaction", blocking_transaction):
+            worker.start()
+            self.assertTrue(entered.wait(timeout=2))
+
+            closer = threading.Thread(target=close_store, daemon=True)
+            closer.start()
+            self.assertFalse(
+                closed.wait(timeout=0.2),
+                "job-store close raced an in-flight SQLite worker",
+            )
+            release.set()
+            self.assertTrue(closed.wait(timeout=2))
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(closer.is_alive())
+
+        with self.assertRaises(JobError) as raised:
+            self.store.create_or_get("closed-store", {"run": True})
+        self.assertEqual(str(raised.exception), "MCP job store is closed")
+        self.store.close()
 
     def test_idempotent_submission_returns_existing_job(self):
         request = {"inline_json": {"benchmarks": [{"name": "sleep"}]}}

@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import os
+import signal
 import socket
 import ssl
 import subprocess
@@ -658,7 +659,20 @@ def _host_key_file_path(
     return resolved
 
 
-class IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+class GracefulThreadingHTTPServer(ThreadingHTTPServer):
+    """Threaded listener that never joins request workers.
+
+    Podman's stop budget is finite, so listener exit must not depend on
+    clients completing their requests.  Daemon workers are already skipped by
+    the stdlib's join queue; block_on_close keeps that contract explicit even
+    if request threads ever stop being daemonized.
+    """
+
+    daemon_threads = True
+    block_on_close = False
+
+
+class IPv6ThreadingHTTPServer(GracefulThreadingHTTPServer):
     """Threading HTTP server variant for IPv6 loopback bindings."""
 
     address_family = socket.AF_INET6
@@ -690,7 +704,7 @@ class TLSHTTPServerMixin:
         super().process_request_thread(request, client_address)
 
 
-class TLSHTTPServer(TLSHTTPServerMixin, ThreadingHTTPServer):
+class TLSHTTPServer(TLSHTTPServerMixin, GracefulThreadingHTTPServer):
     """Threaded HTTPS server with worker-bound TLS handshakes."""
 
 
@@ -1653,6 +1667,25 @@ def _ensure_indexing_services(
 
 
 def main() -> None:
+    stopping = threading.Event()
+    server: ThreadingHTTPServer | None = None
+
+    def _stop_server(_signum, _frame):
+        if stopping.is_set():
+            return
+        stopping.set()
+        # Signal handlers share the main thread.  Once the listener is
+        # running, its shutdown method must run elsewhere so it cannot wait
+        # forever on the serve loop it is supposed to stop.
+        if server is not None:
+            threading.Thread(
+                target=server.shutdown,
+                name="mcp-sigterm-shutdown",
+                daemon=True,
+            ).start()
+
+    signal.signal(signal.SIGTERM, _stop_server)
+
     parser = argparse.ArgumentParser(description="Run the Crucible MCP service")
     parser.add_argument("--bind", required=True)
     parser.add_argument("--port", required=True, type=int)
@@ -1680,6 +1713,8 @@ def main() -> None:
         "--host-bridge-socket", type=Path, default=DEFAULT_HOST_BRIDGE_SOCKET
     )
     args = parser.parse_args()
+    if stopping.is_set():
+        return
 
     if (args.tls_cert is None) != (args.tls_key is None):
         parser.error("--tls-cert and --tls-key must be supplied together")
@@ -1693,57 +1728,65 @@ def main() -> None:
     if args.tls_cert is not None and args.tls_key is not None:
         server_class = TLSIPv6ThreadingHTTPServer if use_ipv6 else TLSHTTPServer
     else:
-        server_class = IPv6ThreadingHTTPServer if use_ipv6 else ThreadingHTTPServer
+        server_class = IPv6ThreadingHTTPServer if use_ipv6 else GracefulThreadingHTTPServer
+    if stopping.is_set():
+        return
     server = server_class((args.bind, args.port), MCPHandler)
-    if args.tls_cert is not None and args.tls_key is not None:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_cert_chain(args.tls_cert, args.tls_key)
-        server.tls_context = context
-    server.tls_enabled = args.tls_cert is not None
-    server.bind_host = args.bind
-    server.allowed_origins = tuple(args.allowed_origin)
-    server.token_path = args.token_file
-    server.jobs = JobStore(args.database)
-    server.ssh_identity_profiles = SSHIdentityProfiles(
-        args.ssh_profile_catalog,
-        args.ssh_agent_socket,
-    )
-    server.ssh_profile_import_root = args.ssh_profile_import_root
-    server.operations = CrucibleOperations(
-        args.crucible_home,
-        InputPolicy([args.input_root], args.max_run_file_bytes),
-        cdm_base_url=args.cdm_url,
-        run_root=args.run_root,
-        log_db=args.log_db,
-    )
-    server.operations.set_result_services_ensurer(
-        lambda: _ensure_indexing_services(
-            args.crucible_home, server.operations, args.host_bridge_socket
-        )
-    )
-    server.operations.run_policy = InputPolicy(
-        [args.run_root, args.database.parent / "runs"]
-    )
-    server.run_manager = RunManager(
-        server.jobs,
-        server.operations,
-        args.database.parent / "runs",
-        [str(args.crucible_home / "bin" / "crucible")],
-        args.max_request_bytes,
-        args.cdm_readiness_timeout,
-        host_execution=True,
-        supervisor_image=args.controller_image,
-        ssh_identity_profiles=server.ssh_identity_profiles,
-        host_bridge_socket=args.host_bridge_socket,
-    )
-    server.audit = AuditLogger(args.audit_log, args.audit_max_bytes, args.audit_retained_files)
-    server.run_manager.reconcile()
-    server.max_request_bytes = args.max_request_bytes
+    server.jobs = None
     try:
+        if stopping.is_set():
+            return
+        if args.tls_cert is not None and args.tls_key is not None:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(args.tls_cert, args.tls_key)
+            server.tls_context = context
+        server.tls_enabled = args.tls_cert is not None
+        server.bind_host = args.bind
+        server.allowed_origins = tuple(args.allowed_origin)
+        server.token_path = args.token_file
+        server.jobs = JobStore(args.database)
+        server.ssh_identity_profiles = SSHIdentityProfiles(
+            args.ssh_profile_catalog,
+            args.ssh_agent_socket,
+        )
+        server.ssh_profile_import_root = args.ssh_profile_import_root
+        server.operations = CrucibleOperations(
+            args.crucible_home,
+            InputPolicy([args.input_root], args.max_run_file_bytes),
+            cdm_base_url=args.cdm_url,
+            run_root=args.run_root,
+            log_db=args.log_db,
+        )
+        server.operations.set_result_services_ensurer(
+            lambda: _ensure_indexing_services(
+                args.crucible_home, server.operations, args.host_bridge_socket
+            )
+        )
+        server.operations.run_policy = InputPolicy(
+            [args.run_root, args.database.parent / "runs"]
+        )
+        server.run_manager = RunManager(
+            server.jobs,
+            server.operations,
+            args.database.parent / "runs",
+            [str(args.crucible_home / "bin" / "crucible")],
+            args.max_request_bytes,
+            args.cdm_readiness_timeout,
+            host_execution=True,
+            supervisor_image=args.controller_image,
+            ssh_identity_profiles=server.ssh_identity_profiles,
+            host_bridge_socket=args.host_bridge_socket,
+        )
+        server.audit = AuditLogger(args.audit_log, args.audit_max_bytes, args.audit_retained_files)
+        server.run_manager.reconcile(should_stop=stopping.is_set)
+        if stopping.is_set():
+            return
+        server.max_request_bytes = args.max_request_bytes
         server.serve_forever()
     finally:
-        server.jobs.close()
+        if server.jobs is not None:
+            server.jobs.close()
         server.server_close()
 
 

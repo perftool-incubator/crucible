@@ -12,7 +12,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .host import (
     DEFAULT_HOST_BRIDGE_SOCKET,
@@ -596,22 +596,31 @@ class RunManager:
         self._launch(job.mcp_job_id, session_id, run_file, job_directory)
         return self.store.get(job.mcp_job_id), True
 
-    def reconcile(self) -> list[Job]:
+    def reconcile(
+        self, *, should_stop: Callable[[], bool] = lambda: False
+    ) -> list[Job]:
         """Recover supervision for jobs surviving an MCP service restart."""
 
         changed: list[Job] = []
         for job in self.store.list_active():
+            if should_stop():
+                break
             if job.supervisor_container_name:
                 try:
                     container = self._inspect_supervisor_container(
-                        job.supervisor_container_name
+                        job.supervisor_container_name,
+                        should_stop=should_stop,
                     )
                 except SupervisorInspectionError:
+                    if should_stop():
+                        break
                     # An inspection failure is not evidence that the
                     # supervisor is gone. Keep the job active and attach a
                     # waiter that can observe its eventual durable outcome.
                     self._reattach_supervisor(job)
                     continue
+                if should_stop():
+                    break
                 if container is None:
                     exit_code = self._read_supervisor_outcome(job)
                     if exit_code is None:
@@ -942,9 +951,18 @@ class RunManager:
             ["podman", *arguments], self.host_bridge_socket
         )
 
-    def _inspect_supervisor_container(self, name: str) -> dict[str, Any] | None:
+    def _inspect_supervisor_container(
+        self,
+        name: str,
+        *,
+        should_stop: Callable[[], bool] = lambda: False,
+    ) -> dict[str, Any] | None:
         last_error: Exception | None = None
         for attempt in range(SUPERVISOR_INSPECTION_ATTEMPTS):
+            if should_stop():
+                raise SupervisorInspectionError(
+                    f"inspection of host Podman supervisor '{name}' interrupted by shutdown"
+                ) from last_error
             try:
                 result = subprocess.run(
                     self._supervisor_podman_command(
@@ -998,6 +1016,10 @@ class RunManager:
                         last_error = ValueError("podman inspect returned malformed state")
 
             if attempt + 1 < SUPERVISOR_INSPECTION_ATTEMPTS:
+                if should_stop():
+                    raise SupervisorInspectionError(
+                        f"inspection of host Podman supervisor '{name}' interrupted by shutdown"
+                    ) from last_error
                 time.sleep(SUPERVISOR_INSPECTION_RETRY_DELAY * (attempt + 1))
 
         raise SupervisorInspectionError(
