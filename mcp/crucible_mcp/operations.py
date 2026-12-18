@@ -4,6 +4,7 @@ import base64
 import binascii
 import copy
 import hashlib
+from http.client import HTTPException
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
@@ -18,9 +19,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
@@ -43,7 +45,9 @@ MAX_ARTIFACT_DIRECTORY_DEPTH = 64
 MAX_ARTIFACT_METADATA_BYTES = 262_144
 MAX_ARTIFACT_READ_BYTES = 131_072
 MAX_ARTIFACT_REDACTION_BYTES = 8_388_608
+MAX_ARTIFACT_DECOMPRESSION_SECONDS = 5
 MAX_ARTIFACT_RESPONSE_BYTES = 1_048_576
+MAX_METRIC_INVENTORY_SOURCES = 256
 MAX_METADATA_RESPONSE_BYTES = 1_048_576
 MAX_MCP_RESPONSE_BYTES = 1_048_576
 MAX_PLAN_RESPONSE_BYTES = 1_048_576
@@ -3358,11 +3362,12 @@ class CrucibleOperations:
             raise OperationError(
                 "authorization", "artifact is outside the approved artifact set", "path_rejected"
             )
-        if not self._is_text_artifact(relative):
+        text_path = self._artifact_text_path(relative)
+        if not self._is_text_artifact(text_path):
             raise OperationError(
                 "user", "artifact is not an approved UTF-8 text artifact", "artifact_not_text"
             )
-        if Path(relative).suffix.lower() in _ARTIFACT_SUFFIXES_WITHOUT_SAFE_REDACTION:
+        if Path(text_path).suffix.lower() in _ARTIFACT_SUFFIXES_WITHOUT_SAFE_REDACTION:
             raise OperationError(
                 "authorization",
                 "credential redaction is not supported for this artifact format",
@@ -3404,6 +3409,9 @@ class CrucibleOperations:
                     "artifact exceeds the bounded redaction scan size",
                     "result_too_large",
                 )
+            stored_size = len(encoded)
+            if text_path != relative:
+                encoded = self._decode_xz_artifact(encoded)
             size = len(encoded)
             if offset > size:
                 raise OperationError(
@@ -3428,7 +3436,11 @@ class CrucibleOperations:
             return {
                 "run_path": str(canonical),
                 "artifact_path": relative,
-                "media_type": self._artifact_media_type(artifact),
+                "media_type": self._artifact_media_type(Path(text_path)),
+                **(
+                    {"compression": "xz", "stored_size": stored_size}
+                    if text_path != relative else {}
+                ),
                 "size": size,
                 "offset": offset,
                 "next_offset": selected_offset,
@@ -3498,13 +3510,58 @@ class CrucibleOperations:
                 return True
         return False
 
+    @staticmethod
+    def _artifact_text_path(relative: str) -> str:
+        """Apply the text policy to the inner name, without opening a second path."""
+        path = Path(relative)
+        return str(path.with_suffix("")) if path.suffix.lower() == ".xz" else relative
+
+    @staticmethod
+    def _decode_xz_artifact(encoded: bytes) -> bytes:
+        """Decode one complete XZ stream before redaction and byte pagination."""
+        deadline = time.monotonic() + MAX_ARTIFACT_DECOMPRESSION_SECONDS
+        try:
+            decoder = lzma.LZMADecompressor(
+                format=lzma.FORMAT_XZ, memlimit=MAX_METADATA_DECOMPRESSOR_MEMORY
+            )
+            output = bytearray()
+            # Yield to the deadline check between bounded output chunks. The
+            # caller already capped the compressed input at the scan limit.
+            chunk = encoded
+            while not decoder.eof:
+                remaining = MAX_ARTIFACT_REDACTION_BYTES + 1 - len(output)
+                output.extend(decoder.decompress(chunk, max_length=min(65_536, remaining)))
+                chunk = b""
+                if len(output) > MAX_ARTIFACT_REDACTION_BYTES:
+                    raise OperationError(
+                        "framework", "expanded artifact exceeds the redaction scan size",
+                        "result_too_large",
+                    )
+                if time.monotonic() > deadline:
+                    raise OperationError(
+                        "framework", "artifact decompression exceeded the time limit",
+                        "artifact_unavailable",
+                    )
+                if not decoder.eof and decoder.needs_input:
+                    raise lzma.LZMAError("truncated stream")
+            if decoder.unused_data:
+                raise lzma.LZMAError("unexpected trailing data")
+            return bytes(output)
+        except lzma.LZMAError as exc:
+            raise OperationError(
+                "user", "artifact is not a single valid bounded XZ stream",
+                "invalid_artifact",
+            ) from exc
+
     @classmethod
     def _is_retrievable_artifact(cls, relative: str) -> bool:
+        text_path = cls._artifact_text_path(relative)
         return (
-            cls._is_text_artifact(relative)
-            and Path(relative).suffix.lower()
+            cls._is_text_artifact(text_path)
+            and Path(text_path).suffix.lower()
             not in _ARTIFACT_SUFFIXES_WITHOUT_SAFE_REDACTION
             and not cls._is_sensitive_artifact(relative)
+            and (text_path == relative or not cls._is_sensitive_artifact(text_path))
         )
 
     @staticmethod
@@ -4405,7 +4462,7 @@ class CrucibleOperations:
         )
 
     def get_indexed_result(
-        self, run: str, request_id: Any = None
+        self, run: str, request_id: Any = None, *, include_metric_types: bool = False
     ) -> dict[str, Any]:
         """Return structured metadata for one historical CDM run."""
 
@@ -4417,17 +4474,54 @@ class CrucibleOperations:
         prefix = f"/api/v1/run/{encoded_run}"
         periods = self.list_indexed_periods(run, request_id=request_id)["periods"]
         tags = self._cdm_request(f"{prefix}/tags").get("tags", [])
+        source_result = self._cdm_request(f"{prefix}/metric-sources")
+        sources = source_result.get("sources", [])
         result = self._redact_summary({
             "run_id": run,
             "tags": tags,
             "benchmark": self._cdm_request(f"{prefix}/benchmark").get("benchmark"),
             "partial_status": self._cdm_request(f"{prefix}/partial-status"),
             "iterations": self._cdm_request(f"{prefix}/iterations").get("iterations", []),
-            "metric_sources": self._cdm_request(f"{prefix}/metric-sources").get("sources", []),
+            "metric_sources": sources,
         })
+        if include_metric_types:
+            result["metric_inventory"] = self._metric_inventory(prefix, source_result.get("sources"))
         result["periods"] = periods
         self._ensure_mcp_response_size(result, request_id, "indexed result response")
         return result
+
+    def _metric_inventory(self, prefix: str, sources: Any) -> list[dict[str, Any]]:
+        """CDM returns parallel arrays. Never assign a type to an uncertain source."""
+        if not isinstance(sources, list) or not all(
+            isinstance(source, str) and source for source in sources
+        ):
+            raise OperationError(
+                "framework", "invalid CDM metric sources", "invalid_result_response"
+            )
+        if not sources:
+            return []
+        if len(sources) > MAX_METRIC_INVENTORY_SOURCES:
+            raise OperationError(
+                "framework", "too many sources for one inventory request", "result_too_large"
+            )
+        groups = self._cdm_request(
+            f"{prefix}/metric-types", method="POST", body={"sources": sources}
+        ).get("types")
+        if (
+            not isinstance(groups, list)
+            or len(groups) != len(sources)
+            or not all(
+                isinstance(group, list) and all(isinstance(name, str) for name in group)
+                for group in groups
+            )
+        ):
+            raise OperationError(
+                "framework", "CDM metric types do not match the requested sources",
+                "invalid_result_response",
+            )
+        return self._redact_summary([
+            {"source": source, "types": group} for source, group in zip(sources, groups)
+        ])
 
     def list_indexed_periods(
         self, run: str, request_id: Any = None
@@ -4952,6 +5046,71 @@ class CrucibleOperations:
             )
         return items[:low], True
 
+    @staticmethod
+    def _cdm_http_error(exc: HTTPError) -> OperationError:
+        """Map documented failures without forwarding upstream bodies or URLs."""
+        status = exc.code
+        details = {"http_status": status}
+        try:
+            raw = exc.read(16_385)
+            data = json.loads(raw) if len(raw) <= 16_384 else None
+        except (OSError, HTTPException, ValueError, RecursionError):
+            data = None
+        finally:
+            exc.close()
+        code = data.get("code") if isinstance(data, dict) else None
+        if isinstance(code, str) and code in {
+            "RUN_NOT_FOUND", "PERIOD_NOT_FOUND", "NO_INSTANCES", "UNKNOWN_FIELDS",
+            "INVALID_AGGREGATION", "INCOMPATIBLE_AGGREGATION", "MISSING_RUN_OR_PERIOD",
+            "INVALID_DISTRIBUTION_STATS", "METRIC_DESCRIPTOR_LIMIT", "METRIC_ID_LIMIT",
+            "OPENSEARCH_QUERY_TRUNCATED", "NATIVE_STATS_LIMIT", "METRIC_DATA_BOUNDARY_LIMIT",
+            "METRIC_DATA_DATA_QUALITY", "NATIVE_STATS_DATA_QUALITY", "OPENSEARCH_CIRCUIT_BREAKER",
+            "OPENSEARCH_REJECTED_EXECUTION", "NATIVE_STATS_PIT_UNSUPPORTED",
+            "OPENSEARCH_SEARCH_TIMEOUT", "OPENSEARCH_QUERY_FAILED", "METRIC_QUERY_FAILED",
+        }:
+            details["cdm_code"] = code
+        if status == 404 and code == "RUN_NOT_FOUND":
+            return OperationError("user", "CDM run not found", "not_found", details)
+        if status == 404 and code == "PERIOD_NOT_FOUND":
+            return OperationError(
+                "user", "Period not found. List periods for this run again.",
+                "period_not_found", details,
+            )
+        if status in (401, 403):
+            return OperationError("authorization", "CDM access denied", "access_denied", details)
+        if status == 413:
+            return OperationError(
+                "framework", "CDM query exceeded a limit. Narrow its scope explicitly.",
+                "result_too_large", details,
+            )
+        if status == 422 and code in (
+            "METRIC_DATA_DATA_QUALITY", "NATIVE_STATS_DATA_QUALITY", "METRIC_DATA_BOUNDARY_LIMIT",
+        ):
+            return OperationError(
+                "framework", "CDM reported a data quality failure. Do not use this series.",
+                "invalid_result_response", details,
+            )
+        if status in (400, 422):
+            return OperationError(
+                "user", "CDM rejected the query. Check metric names, period and aggregation.",
+                "invalid_metric_query", details,
+            )
+        if status == 500 and code == "METRIC_QUERY_FAILED":
+            return OperationError(
+                "framework", "Metric query failed. Check the run's metric inventory, period and breakout.",
+                "metric_query_failed", details,
+            )
+        if status == 501 and code == "NATIVE_STATS_PIT_UNSUPPORTED":
+            return OperationError(
+                "user", "CDM does not support the requested native statistics.",
+                "metric_unsupported", details,
+            )
+        message = (
+            "CDM is under load. Defer the query or reduce concurrency."
+            if status == 429 else "CDM query is unavailable"
+        )
+        return OperationError("framework", message, "result_query_failed", details)
+
     def _cdm_request(
         self, path: str, *, method: str = "GET", body: dict[str, Any] | None = None
     ) -> dict[str, Any]:
@@ -4966,7 +5125,13 @@ class CrucibleOperations:
             payload = json.loads(raw.decode("utf-8"))
         except OperationError:
             raise
-        except (OSError, URLError, json.JSONDecodeError) as exc:
+        except HTTPError as exc:
+            raise self._cdm_http_error(exc) from exc
+        except (ValueError, RecursionError) as exc:
+            raise OperationError(
+                "framework", "CDM query returned an invalid response", "invalid_result_response"
+            ) from exc
+        except (OSError, URLError, HTTPException) as exc:
             raise OperationError("framework", "CDM query is unavailable", "result_query_failed") from exc
         if not isinstance(payload, dict):
             raise OperationError("framework", "CDM query returned an invalid response", "invalid_result_response")

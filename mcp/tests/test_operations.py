@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from crucible_mcp.operations import (
     MAX_ARTIFACT_READ_BYTES,
@@ -1305,6 +1306,78 @@ class TestCrucibleOperations(unittest.TestCase):
         self.assertEqual(result["partial_status"], {"status": "complete"})
         self.assertEqual(result["periods"], [])
         self.assertEqual(request.call_count, 5)
+        self.assertNotIn("metric_inventory", result)
+
+    def test_indexed_metric_inventory_matches_sources_in_one_request(self):
+        def query(path, **kwargs):
+            if path.endswith("/metric-sources"):
+                return {"sources": ["cpu", "network"]}
+            if path.endswith("/metric-types"):
+                self.assertEqual(path, "/api/v1/run/run-1/metric-types")
+                self.assertEqual(kwargs, {"method": "POST", "body": {"sources": ["cpu", "network"]}})
+                return {"types": [["busy", "idle"], []]}
+            return {}
+
+        with patch.object(self.operations, "list_indexed_results", return_value={"run_ids": ["run-1"]}), \
+                patch.object(self.operations, "list_indexed_periods", return_value={"periods": []}), \
+                patch.object(self.operations, "_cdm_request", side_effect=query) as request:
+            result = self.operations.get_indexed_result("run-1", include_metric_types=True)
+        self.assertEqual(request.call_count, 6)
+        self.assertEqual(result["metric_inventory"], [
+            {"source": "cpu", "types": ["busy", "idle"]},
+            {"source": "network", "types": []},
+        ])
+
+    def test_indexed_metric_inventory_bounds_and_validates_alignment(self):
+        with patch.object(self.operations, "_cdm_request") as request:
+            self.assertEqual(self.operations._metric_inventory("/run", []), [])
+            for sources in (None, "cpu", [None], ["cpu"] * 257):
+                with self.assertRaises(OperationError):
+                    self.operations._metric_inventory("/run", sources)
+            request.assert_not_called()
+            for groups in (None, [], [["ok"], []], ["wrong-shape"], [[42]]):
+                request.return_value = {"types": groups}
+                with self.assertRaises(OperationError) as error:
+                    self.operations._metric_inventory("/run", ["cpu"])
+                self.assertEqual(error.exception.code, "invalid_result_response")
+
+    def test_cdm_http_errors_distinguish_query_scope_from_service_failure(self):
+        for status, code, reason in (
+            (400, "INCOMPATIBLE_AGGREGATION", "invalid_metric_query"),
+            (404, "RUN_NOT_FOUND", "not_found"),
+            (404, "PERIOD_NOT_FOUND", "period_not_found"),
+            (413, "METRIC_ID_LIMIT", "result_too_large"),
+            (422, "METRIC_DATA_DATA_QUALITY", "invalid_result_response"),
+            (422, "METRIC_DATA_BOUNDARY_LIMIT", "invalid_result_response"),
+            (429, "OPENSEARCH_REJECTED_EXECUTION", "result_query_failed"),
+            (500, "METRIC_QUERY_FAILED", "metric_query_failed"),
+            (500, "OPENSEARCH_QUERY_FAILED", "result_query_failed"),
+            (501, "NATIVE_STATS_PIT_UNSUPPORTED", "metric_unsupported"),
+            (503, "NO_INSTANCES", "result_query_failed"),
+        ):
+            body = io.BytesIO(json.dumps({"code": code, "error": "private payload"}).encode())
+            failure = HTTPError("http://example.invalid", status, "private detail", {}, body)
+            with self.subTest(code=code), patch("crucible_mcp.operations.urlopen", side_effect=failure) as send:
+                with self.assertRaises(OperationError) as error:
+                    self.operations.get_indexed_metric(
+                        run="r1", period="p1", source="cpu", metric_type="busy"
+                    )
+                sent = json.loads(send.call_args.args[0].data)
+                self.assertEqual((sent["run"], sent["period"]), ("r1", "p1"))
+                self.assertTrue(body.closed)
+                self.assertEqual(error.exception.code, reason)
+                self.assertEqual(error.exception.details, {"http_status": status, "cdm_code": code})
+                self.assertNotIn("private", json.dumps(error.exception.as_dict()))
+
+    def test_cdm_error_omits_unknown_or_oversized_details(self):
+        for raw in (b"private body", b'{"code":"private"}', b" " * 16384 + b'{"code":"RUN_NOT_FOUND"}'):
+            failure = HTTPError("http://example.invalid", 404, "private", {}, io.BytesIO(raw))
+            with patch("crucible_mcp.operations.urlopen", side_effect=failure):
+                with self.assertRaises(OperationError) as error:
+                    self.operations._cdm_request("/api/v1/metric-data")
+                self.assertEqual(error.exception.code, "result_query_failed")
+                self.assertEqual(error.exception.details, {"http_status": 404})
+                self.assertNotIn("private", json.dumps(error.exception.as_dict()))
 
     def test_empty_indexed_periods_redacts_credential_shaped_run_id(self):
         token = "ghp_" + "A" * 36
@@ -3163,6 +3236,91 @@ class TestCrucibleOperations(unittest.TestCase):
         self.assertFalse(first["complete"])
         self.assertEqual(second["text"], "γ\n")
         self.assertTrue(second["complete"])
+
+    def test_xz_artifact_lists_stored_size_and_pages_redacted_text(self):
+        run_directory = self.root / "run" / "artifact-xz"
+        relative = "run/tool-data/profiler/bpf/rx-dim-stdout.txt.xz"
+        artifact = run_directory / relative
+        artifact.parent.mkdir(parents=True)
+        data = ("αβ\npassword: |\n  private-value\n" + "dim=0\n" * 12_000).encode()
+        stored = lzma.compress(data)
+        artifact.write_bytes(stored)
+        listing = self.operations.list_run_artifacts(run_directory)
+        item, = listing["artifacts"]
+        self.assertTrue(item["retrievable"])
+        self.assertEqual(item["size"], len(stored))
+        first = self.operations.get_run_artifact(run_directory, relative, limit=4)
+        self.assertEqual(first["text"], "αβ")
+        self.assertEqual(first["next_offset"], 4)
+        self.assertFalse(first["complete"])
+        self.assertEqual(first["size"], len(data))
+        self.assertEqual(first["stored_size"], len(stored))
+        self.assertEqual(first["compression"], "xz")
+        self.assertEqual(first["media_type"], "text/plain")
+        self.assertEqual(first["artifact_path"], relative)
+        private = data.index(b"private-value")
+        page = self.operations.get_run_artifact(
+            run_directory, relative, offset=private, limit=13
+        )
+        self.assertNotIn("private-value", page["text"])
+        self.assertEqual(page["next_offset"], private + 13)
+        last = self.operations.get_run_artifact(
+            run_directory, relative, offset=len(data) - 6
+        )
+        self.assertEqual(last["text"], "dim=0\n")
+        self.assertTrue(last["complete"])
+        self.assertEqual(last["next_offset"], len(data))
+
+    def test_xz_artifact_preserves_inner_file_policy(self):
+        run_directory = self.root / "run" / "artifact-xz-policy"
+        directory = run_directory / "run" / "tool-data"
+        directory.mkdir(parents=True)
+        for name in (
+            "config.json.xz", "engine-env.txt.XZ", "data.xml.xz",
+            "data.csv.xz", "archive.tar.xz", "data.txt.xz.xz", "capture.bin.xz",
+        ):
+            with self.subTest(name=name):
+                (directory / name).write_bytes(lzma.compress(b"hidden"))
+                with self.assertRaises(OperationError) as denied:
+                    self.operations.get_run_artifact(run_directory, f"run/tool-data/{name}")
+                self.assertIn(denied.exception.code, ("artifact_not_text", "artifact_not_retrievable"))
+        listing = self.operations.list_run_artifacts(run_directory)
+        self.assertTrue(listing["artifacts"])
+        self.assertFalse(any(a["retrievable"] for a in listing["artifacts"]))
+
+    def test_xz_artifact_rejects_invalid_streams_before_returning_any_page(self):
+        run_directory = self.root / "run" / "artifact-xz-invalid"
+        relative = "run/tool-data/log.txt.xz"
+        artifact = run_directory / relative
+        artifact.parent.mkdir(parents=True)
+        valid = lzma.compress(b"valid prefix")
+        for content in (
+            b"", b"invalid", valid[:-1], valid + valid, valid + b"tail",
+            lzma.compress(b"valid prefix\xff"),
+        ):
+            with self.subTest(length=len(content)):
+                artifact.write_bytes(content)
+                with self.assertRaises(OperationError) as invalid:
+                    self.operations.get_run_artifact(run_directory, relative, limit=1)
+                self.assertEqual(invalid.exception.code, "invalid_artifact")
+
+    def test_xz_artifact_caps_memory_time_and_expansion_before_paging(self):
+        run_directory = self.root / "run" / "artifact-xz-bounds"
+        relative = "run/tool-data/log.txt.xz"
+        artifact = run_directory / relative
+        artifact.parent.mkdir(parents=True)
+        artifact.write_bytes(lzma.compress(b"A" * 1024))
+        with patch("crucible_mcp.operations.MAX_ARTIFACT_REDACTION_BYTES", 1024):
+            self.assertTrue(self.operations.get_run_artifact(run_directory, relative)["complete"])
+        for limit, value, expected in (
+            ("MAX_ARTIFACT_REDACTION_BYTES", 1023, "result_too_large"),
+            ("MAX_METADATA_DECOMPRESSOR_MEMORY", 1024, "invalid_artifact"),
+            ("MAX_ARTIFACT_DECOMPRESSION_SECONDS", -1, "artifact_unavailable"),
+        ):
+            with self.subTest(limit=limit), patch(f"crucible_mcp.operations.{limit}", value):
+                with self.assertRaises(OperationError) as invalid:
+                    self.operations.get_run_artifact(run_directory, relative, limit=1)
+                self.assertEqual(invalid.exception.code, expected)
 
     def test_get_run_artifact_redacts_credentials_across_lines_and_pages(self):
         run_directory = self.root / "run" / "artifact-credential-redaction"
