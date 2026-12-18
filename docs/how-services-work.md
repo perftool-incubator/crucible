@@ -538,11 +538,18 @@ metadata.
 approved result subtrees: `run/iterations`, `run/tool-data`, `run/sysinfo`, and
 `run/opensearch`, plus `run/result-summary.json`. `get_run_artifact` accepts
 those returned relative paths but retrieves only bounded UTF-8 text from the
-allowlisted subtrees; credential-like content is redacted while raw-file byte
-offsets are preserved. To keep content inspection bounded, an individual
-artifact larger than 8 MiB is rejected. Configuration files, credentials,
-archives, symlinks, environment dumps, binary files, compressed artifacts,
-CSV, and XML are not retrievable. CSV and XML remain visible as artifact
+allowlisted subtrees. Redaction inspects the whole text before slicing it.
+An approved text file such as `rx-dim-stdout.txt.xz` can also be read as
+a single XZ stream. The inner file name must pass the same text policy.
+Stored and expanded content must each fit in 8 MiB. Decoding uses a
+128 MiB decoder memory limit and a five-second time budget. The listing
+reports stored size and eligibility without decompressing files. For XZ
+reads, `compression` is `xz`, `stored_size` is the compressed byte count,
+and `size`, `offset` and `next_offset` refer to decompressed bytes before
+redaction. Follow the cursor even when redaction changes the text length.
+Configuration files, credentials, archives, symlinks, environment dumps,
+binary files, other compression formats, CSV, and XML are not retrievable.
+CSV and XML remain visible as artifact
 metadata, but are marked non-retrievable because the generic redactor does not
 parse their formats safely. Artifact paths containing recognized
 credential-like values are omitted from listings and denied for direct reads.

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import URLError
@@ -43,6 +44,7 @@ MAX_ARTIFACT_DIRECTORY_DEPTH = 64
 MAX_ARTIFACT_METADATA_BYTES = 262_144
 MAX_ARTIFACT_READ_BYTES = 131_072
 MAX_ARTIFACT_REDACTION_BYTES = 8_388_608
+MAX_ARTIFACT_DECOMPRESSION_SECONDS = 5
 MAX_ARTIFACT_RESPONSE_BYTES = 1_048_576
 MAX_METADATA_RESPONSE_BYTES = 1_048_576
 MAX_MCP_RESPONSE_BYTES = 1_048_576
@@ -3358,11 +3360,12 @@ class CrucibleOperations:
             raise OperationError(
                 "authorization", "artifact is outside the approved artifact set", "path_rejected"
             )
-        if not self._is_text_artifact(relative):
+        text_path = self._artifact_text_path(relative)
+        if not self._is_text_artifact(text_path):
             raise OperationError(
                 "user", "artifact is not an approved UTF-8 text artifact", "artifact_not_text"
             )
-        if Path(relative).suffix.lower() in _ARTIFACT_SUFFIXES_WITHOUT_SAFE_REDACTION:
+        if Path(text_path).suffix.lower() in _ARTIFACT_SUFFIXES_WITHOUT_SAFE_REDACTION:
             raise OperationError(
                 "authorization",
                 "credential redaction is not supported for this artifact format",
@@ -3404,6 +3407,9 @@ class CrucibleOperations:
                     "artifact exceeds the bounded redaction scan size",
                     "result_too_large",
                 )
+            stored_size = len(encoded)
+            if text_path != relative:
+                encoded = self._decode_xz_artifact(encoded)
             size = len(encoded)
             if offset > size:
                 raise OperationError(
@@ -3428,7 +3434,11 @@ class CrucibleOperations:
             return {
                 "run_path": str(canonical),
                 "artifact_path": relative,
-                "media_type": self._artifact_media_type(artifact),
+                "media_type": self._artifact_media_type(Path(text_path)),
+                **(
+                    {"compression": "xz", "stored_size": stored_size}
+                    if text_path != relative else {}
+                ),
                 "size": size,
                 "offset": offset,
                 "next_offset": selected_offset,
@@ -3498,13 +3508,58 @@ class CrucibleOperations:
                 return True
         return False
 
+    @staticmethod
+    def _artifact_text_path(relative: str) -> str:
+        """Apply the text policy to the inner name, without opening a second path."""
+        path = Path(relative)
+        return str(path.with_suffix("")) if path.suffix.lower() == ".xz" else relative
+
+    @staticmethod
+    def _decode_xz_artifact(encoded: bytes) -> bytes:
+        """Decode one complete XZ stream before redaction and byte pagination."""
+        deadline = time.monotonic() + MAX_ARTIFACT_DECOMPRESSION_SECONDS
+        try:
+            decoder = lzma.LZMADecompressor(
+                format=lzma.FORMAT_XZ, memlimit=MAX_METADATA_DECOMPRESSOR_MEMORY
+            )
+            output = bytearray()
+            # Yield to the deadline check between bounded output chunks. The
+            # caller already capped the compressed input at the scan limit.
+            chunk = encoded
+            while not decoder.eof:
+                remaining = MAX_ARTIFACT_REDACTION_BYTES + 1 - len(output)
+                output.extend(decoder.decompress(chunk, max_length=min(65_536, remaining)))
+                chunk = b""
+                if len(output) > MAX_ARTIFACT_REDACTION_BYTES:
+                    raise OperationError(
+                        "framework", "expanded artifact exceeds the redaction scan size",
+                        "result_too_large",
+                    )
+                if time.monotonic() > deadline:
+                    raise OperationError(
+                        "framework", "artifact decompression exceeded the time limit",
+                        "artifact_unavailable",
+                    )
+                if not decoder.eof and decoder.needs_input:
+                    raise lzma.LZMAError("truncated stream")
+            if decoder.unused_data:
+                raise lzma.LZMAError("unexpected trailing data")
+            return bytes(output)
+        except lzma.LZMAError as exc:
+            raise OperationError(
+                "user", "artifact is not a single valid bounded XZ stream",
+                "invalid_artifact",
+            ) from exc
+
     @classmethod
     def _is_retrievable_artifact(cls, relative: str) -> bool:
+        text_path = cls._artifact_text_path(relative)
         return (
-            cls._is_text_artifact(relative)
-            and Path(relative).suffix.lower()
+            cls._is_text_artifact(text_path)
+            and Path(text_path).suffix.lower()
             not in _ARTIFACT_SUFFIXES_WITHOUT_SAFE_REDACTION
             and not cls._is_sensitive_artifact(relative)
+            and (text_path == relative or not cls._is_sensitive_artifact(text_path))
         )
 
     @staticmethod

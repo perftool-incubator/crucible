@@ -3164,6 +3164,91 @@ class TestCrucibleOperations(unittest.TestCase):
         self.assertEqual(second["text"], "γ\n")
         self.assertTrue(second["complete"])
 
+    def test_xz_artifact_lists_stored_size_and_pages_redacted_text(self):
+        run_directory = self.root / "run" / "artifact-xz"
+        relative = "run/tool-data/profiler/bpf/rx-dim-stdout.txt.xz"
+        artifact = run_directory / relative
+        artifact.parent.mkdir(parents=True)
+        data = ("αβ\npassword: |\n  private-value\n" + "dim=0\n" * 12_000).encode()
+        stored = lzma.compress(data)
+        artifact.write_bytes(stored)
+        listing = self.operations.list_run_artifacts(run_directory)
+        item, = listing["artifacts"]
+        self.assertTrue(item["retrievable"])
+        self.assertEqual(item["size"], len(stored))
+        first = self.operations.get_run_artifact(run_directory, relative, limit=4)
+        self.assertEqual(first["text"], "αβ")
+        self.assertEqual(first["next_offset"], 4)
+        self.assertFalse(first["complete"])
+        self.assertEqual(first["size"], len(data))
+        self.assertEqual(first["stored_size"], len(stored))
+        self.assertEqual(first["compression"], "xz")
+        self.assertEqual(first["media_type"], "text/plain")
+        self.assertEqual(first["artifact_path"], relative)
+        private = data.index(b"private-value")
+        page = self.operations.get_run_artifact(
+            run_directory, relative, offset=private, limit=13
+        )
+        self.assertNotIn("private-value", page["text"])
+        self.assertEqual(page["next_offset"], private + 13)
+        last = self.operations.get_run_artifact(
+            run_directory, relative, offset=len(data) - 6
+        )
+        self.assertEqual(last["text"], "dim=0\n")
+        self.assertTrue(last["complete"])
+        self.assertEqual(last["next_offset"], len(data))
+
+    def test_xz_artifact_preserves_inner_file_policy(self):
+        run_directory = self.root / "run" / "artifact-xz-policy"
+        directory = run_directory / "run" / "tool-data"
+        directory.mkdir(parents=True)
+        for name in (
+            "config.json.xz", "engine-env.txt.XZ", "data.xml.xz",
+            "data.csv.xz", "archive.tar.xz", "data.txt.xz.xz", "capture.bin.xz",
+        ):
+            with self.subTest(name=name):
+                (directory / name).write_bytes(lzma.compress(b"hidden"))
+                with self.assertRaises(OperationError) as denied:
+                    self.operations.get_run_artifact(run_directory, f"run/tool-data/{name}")
+                self.assertIn(denied.exception.code, ("artifact_not_text", "artifact_not_retrievable"))
+        listing = self.operations.list_run_artifacts(run_directory)
+        self.assertTrue(listing["artifacts"])
+        self.assertFalse(any(a["retrievable"] for a in listing["artifacts"]))
+
+    def test_xz_artifact_rejects_invalid_streams_before_returning_any_page(self):
+        run_directory = self.root / "run" / "artifact-xz-invalid"
+        relative = "run/tool-data/log.txt.xz"
+        artifact = run_directory / relative
+        artifact.parent.mkdir(parents=True)
+        valid = lzma.compress(b"valid prefix")
+        for content in (
+            b"", b"invalid", valid[:-1], valid + valid, valid + b"tail",
+            lzma.compress(b"valid prefix\xff"),
+        ):
+            with self.subTest(length=len(content)):
+                artifact.write_bytes(content)
+                with self.assertRaises(OperationError) as invalid:
+                    self.operations.get_run_artifact(run_directory, relative, limit=1)
+                self.assertEqual(invalid.exception.code, "invalid_artifact")
+
+    def test_xz_artifact_caps_memory_time_and_expansion_before_paging(self):
+        run_directory = self.root / "run" / "artifact-xz-bounds"
+        relative = "run/tool-data/log.txt.xz"
+        artifact = run_directory / relative
+        artifact.parent.mkdir(parents=True)
+        artifact.write_bytes(lzma.compress(b"A" * 1024))
+        with patch("crucible_mcp.operations.MAX_ARTIFACT_REDACTION_BYTES", 1024):
+            self.assertTrue(self.operations.get_run_artifact(run_directory, relative)["complete"])
+        for limit, value, expected in (
+            ("MAX_ARTIFACT_REDACTION_BYTES", 1023, "result_too_large"),
+            ("MAX_METADATA_DECOMPRESSOR_MEMORY", 1024, "invalid_artifact"),
+            ("MAX_ARTIFACT_DECOMPRESSION_SECONDS", -1, "artifact_unavailable"),
+        ):
+            with self.subTest(limit=limit), patch(f"crucible_mcp.operations.{limit}", value):
+                with self.assertRaises(OperationError) as invalid:
+                    self.operations.get_run_artifact(run_directory, relative, limit=1)
+                self.assertEqual(invalid.exception.code, expected)
+
     def test_get_run_artifact_redacts_credentials_across_lines_and_pages(self):
         run_directory = self.root / "run" / "artifact-credential-redaction"
         artifact = run_directory / "run" / "iterations" / "output.txt"

@@ -274,7 +274,8 @@ TOOL_DEFINITIONS = (
         "name": "get_run_artifact",
         "description": (
             "Read a bounded, credential-redacted UTF-8 slice of an approved local run artifact. "
-            "Offsets refer to raw file bytes; artifacts over 8 MiB are rejected."
+            "For .xz text, offsets and size use decompressed bytes before redaction. "
+            "Stored and expanded content must each fit in 8 MiB."
         ),
         "inputSchema": {
             "type": "object",
