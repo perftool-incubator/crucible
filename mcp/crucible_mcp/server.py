@@ -274,7 +274,8 @@ TOOL_DEFINITIONS = (
         "name": "get_run_artifact",
         "description": (
             "Read a bounded, credential-redacted UTF-8 slice of an approved local run artifact. "
-            "Offsets refer to raw file bytes; artifacts over 8 MiB are rejected."
+            "For .xz text, offsets and size use decompressed bytes before redaction. "
+            "Stored and expanded content must each fit in 8 MiB."
         ),
         "inputSchema": {
             "type": "object",
@@ -340,9 +341,18 @@ TOOL_DEFINITIONS = (
         "description": (
             "Get structured metadata for a historical CDM run (run ID limited to "
             f"{MAX_INDEXED_QUERY_RUN_ID_BYTES} UTF-8 bytes); "
-            "credential-like tag values are redacted."
+            "credential-like tag values are redacted. Set include_metric_types to "
+            "return the run's metric_inventory grouped by source."
         ),
-        "inputSchema": {"type": "object", "properties": {"run": {"type": "string", "minLength": 1}}, "required": ["run"], "additionalProperties": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run": {"type": "string", "minLength": 1},
+                "include_metric_types": {"type": "boolean", "default": False},
+            },
+            "required": ["run"],
+            "additionalProperties": False,
+        },
     },
     {
         "name": "list_indexed_periods",
@@ -1212,7 +1222,8 @@ class MCPHandler(BaseHTTPRequestHandler):
                 )
             elif name == "get_indexed_result":
                 value = self.server.operations.get_indexed_result(
-                    arguments.get("run", ""), request_id=request_id
+                    arguments.get("run", ""), request_id=request_id,
+                    include_metric_types=arguments.get("include_metric_types", False),
                 )
             elif name == "list_indexed_periods":
                 value = self.server.operations.list_indexed_periods(
