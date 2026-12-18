@@ -1215,6 +1215,28 @@ class TestServer(unittest.TestCase):
                 ensure_services.assert_called_once_with()
                 operation.assert_called_once()
 
+    def test_indexed_metric_inventory_is_opt_in(self):
+        self.server.operations.set_result_services_ensurer(Mock())
+        inventory = [{"source": "cpu", "types": ["busy"]}]
+        operation = Mock(return_value={"run_id": "r1", "metric_inventory": inventory})
+        self.server.operations.get_indexed_result = operation
+        for flag in ("true", True):
+            body = json.dumps({
+                "jsonrpc": "2.0", "id": 61, "method": "tools/call",
+                "params": {
+                    "name": "get_indexed_result",
+                    "arguments": {"run": "r1", "include_metric_types": flag},
+                },
+            })
+            status, payload = self.request("POST", "/mcp", body, self.token)
+            self.assertEqual(status, 200)
+            if flag is True:
+                self.assertEqual(payload["result"]["structuredContent"]["metric_inventory"], inventory)
+                operation.assert_called_once_with("r1", request_id=61, include_metric_types=True)
+            else:
+                self.assertIn("error", payload)
+                operation.assert_not_called()
+
     def test_indexed_query_rejects_oversized_utf8_ids_before_service_start(self):
         job, _ = self.server.jobs.create_or_get(
             "active-indexed-query", {"run": "pending"}
@@ -1326,7 +1348,7 @@ class TestServer(unittest.TestCase):
         self.assertNotIn("error", payload)
         ensure_services.assert_called_once_with()
         self.server.operations.get_indexed_result.assert_called_once_with(
-            "cdm-run-ready", request_id=66
+            "cdm-run-ready", request_id=66, include_metric_types=False
         )
         updated = self.server.jobs.get(job.mcp_job_id)
         self.assertEqual(updated.result_status, ResultStatus.AVAILABLE)
@@ -1412,6 +1434,31 @@ class TestServer(unittest.TestCase):
         self.assertEqual(
             self.server.jobs.get(job.mcp_job_id).indexed_query_status,
             IndexedQueryStatus.UNAVAILABLE,
+        )
+
+    def test_cdm_metric_query_failed_preserves_run_readiness(self):
+        run = "cdm-run-metric-failed"
+        job = self.create_completed_indexed_job(run)
+        self.server.jobs.update_indexed_query_status(run, IndexedQueryStatus.READY)
+        self.server.operations.set_result_services_ensurer(Mock())
+        self.server.operations.get_indexed_metric = Mock(
+            side_effect=OperationError("framework", "Metric query failed", "metric_query_failed")
+        )
+        body = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 69,
+            "method": "tools/call",
+            "params": {
+                "name": "get_indexed_metric",
+                "arguments": {"run": run, "source": "fio", "type": "missing", "period": "p1"},
+            },
+        })
+        status, payload = self.request("POST", "/mcp", body, self.token)
+        self.assertEqual(status, 200)
+        self.assertIn("metric_query_failed", payload["error"]["message"])
+        self.assertEqual(
+            self.server.jobs.get(job.mcp_job_id).indexed_query_status,
+            IndexedQueryStatus.READY,
         )
 
     def test_invalid_metric_window_does_not_start_services(self):

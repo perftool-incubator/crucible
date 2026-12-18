@@ -355,7 +355,7 @@ through the standard `tools/list` request; the current interface is:
 | `get_run_logs` | Read a bounded, credential-redacted slice of runner output; pagination offsets refer to raw log bytes, and the response reports `redacted` plus the number of affected `redacted_lines`. |
 | `get_run_summary` | Retrieve a credential-redacted summary of a completed submitted run when the serialized MCP response fits the 1 MiB response budget. |
 | `list_indexed_results` | Search historical indexed result run IDs through CDM. |
-| `get_indexed_result` | Retrieve structured metadata for one historical indexed run. |
+| `get_indexed_result` | Retrieve structured metadata for one historical indexed run. Set `include_metric_types` to true to include types grouped by source. |
 | `list_indexed_periods` | List every primary period and sample associated with an indexed run. |
 | `get_indexed_metric` | Query indexed metric data for a historical run with bounded range and resolution options; credential-like text fields are redacted. |
 | `list_log_sessions` | List recent logger sessions without returning their full contents; command metadata is credential-redacted and oversized command strings are omitted. |
@@ -392,6 +392,23 @@ start services or probe CDM, and the indexed-query state is only the last
 observation—not a guarantee that the service is still available. Indexed tools
 continue to return an actionable error if OpenSearch/CDM cannot be started or
 reached.
+
+For discovery, `get_indexed_result` returns `metric_sources` by default. With
+`include_metric_types` enabled it also returns `metric_inventory`, an array
+of objects containing `source` and `types`. One extra CDM request covers up to
+256 sources. An empty list of types records an empty inventory for that source,
+not a measurement of zero. Inconsistent source and type arrays return
+`invalid_result_response`. The normal MCP response limit still applies.
+
+CDM query errors include the HTTP status and a recognized CDM code when
+available in `details`. When CDM reports `PERIOD_NOT_FOUND`, the tool returns
+`period_not_found`. Metric queries always include the run, so a missing
+period may also yield a generic failure. Invalid and oversized requests return
+`invalid_metric_query` and `result_too_large` respectively. HTTP 500 with
+`METRIC_QUERY_FAILED` returns `metric_query_failed` and leaves readiness
+unchanged. Check the run's metric inventory, period and breakout before retrying.
+A service outage returns `result_query_failed`. Error bodies and internal
+service URLs are omitted.
 
 `get_run_logs` redacts affected line fragments without suppressing unrelated
 lines in the same page. Its `redacted` flag and `redacted_lines` count describe
